@@ -85,6 +85,7 @@ describe('AuditLogPage', () => {
         targetRequestId: 'request-1',
         targetType: 'access_request',
         targetId: 'request-1',
+        reason: 'Approved for the release window.',
         occurredAt: '2026-10-01T11:00:00.000Z',
       }],
       page: 1,
@@ -101,6 +102,7 @@ describe('AuditLogPage', () => {
     expect(await screen.findByText('الموافقة على طلب')).toBeInTheDocument()
     expect(screen.getByText(/Amina Rahman/)).toBeInTheDocument()
     expect(screen.getByText('request-1')).toBeInTheDocument()
+    expect(screen.getByText('Approved for the release window.')).toBeInTheDocument()
     expect(container.querySelector('time')).toHaveAttribute(
       'datetime',
       '2026-10-01T11:00:00.000Z',

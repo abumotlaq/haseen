@@ -12,6 +12,7 @@ export type PermissionResource =
   | 'access-requests'
   | 'audit-logs'
   | 'access-reviews'
+  | 'external-entitlements'
 
 export interface Permission {
   id: string
@@ -105,6 +106,48 @@ export const permissions = [
     description: 'تسجيل قرارات اعتماد الوصول.',
     resource: 'access-reviews',
     action: 'approve',
+  },
+  {
+    id: 'external-entitlements.hr-employee-records-read',
+    name: 'عرض سجلات الموظفين في نظام الموارد البشرية',
+    description: 'استحقاق خارجي مستقل عن صلاحية عرض مستخدمي Haseen.',
+    resource: 'external-entitlements',
+    action: 'read',
+  },
+  {
+    id: 'external-entitlements.hr-employee-records-update',
+    name: 'تعديل سجلات الموظفين في نظام الموارد البشرية',
+    description: 'استحقاق خارجي مستقل عن صلاحيات إدارة مستخدمي Haseen.',
+    resource: 'external-entitlements',
+    action: 'update',
+  },
+  {
+    id: 'external-entitlements.application-admin',
+    name: 'إدارة التطبيقات الخارجية',
+    description: 'استحقاق إدارة التطبيقات في المنصة الخارجية.',
+    resource: 'external-entitlements',
+    action: 'update',
+  },
+  {
+    id: 'external-entitlements.production-server-shell',
+    name: 'الوصول إلى واجهة أوامر خادم الإنتاج',
+    description: 'استحقاق خارجي للوصول إلى واجهة أوامر خادم الإنتاج.',
+    resource: 'external-entitlements',
+    action: 'update',
+  },
+  {
+    id: 'external-entitlements.finance-reports-read',
+    name: 'عرض التقارير المالية الخارجية',
+    description: 'استحقاق خارجي لقراءة تقارير قاعدة البيانات المالية.',
+    resource: 'external-entitlements',
+    action: 'read',
+  },
+  {
+    id: 'external-entitlements.finance-database-admin',
+    name: 'إدارة قاعدة البيانات المالية الخارجية',
+    description: 'استحقاق خارجي لإدارة قاعدة البيانات المالية.',
+    resource: 'external-entitlements',
+    action: 'update',
   },
 ] as const satisfies readonly Permission[]
   export type PermissionId = (typeof permissions)[number]['id']

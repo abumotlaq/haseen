@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
-import type { User, UserRole } from '../data/users'
+import { assignableUserRoles } from '../data/users'
+import type { User } from '../data/users'
 import { formatNumber, getRoleLabel } from '../utils/arabicPresentation'
 
 interface RolesPageProps {
@@ -7,16 +8,8 @@ interface RolesPageProps {
   permissions?: readonly string[]
 }
 
-const roles: UserRole[] = [
-  'Administrator',
-  'Manager',
-  'Developer',
-  'Analyst',
-  'Viewer',
-]
-
 function RolesPage({ users, permissions = [] }: RolesPageProps) {
-  const roleCounts = roles.map((role) => ({
+  const roleCounts = assignableUserRoles.map((role) => ({
     role,
     count: users.filter((user) => user.role === role).length,
   }))

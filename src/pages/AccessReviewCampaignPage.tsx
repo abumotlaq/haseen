@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
   getAccessReviewCampaign,
+  remediateAccessReviewItem,
   recordAccessReviewDecision,
 } from '../api/accessReviews'
 import type {
@@ -25,6 +26,7 @@ type LoadResult =
 
 interface AccessReviewCampaignPageProps {
   canDecide: boolean
+  canManageRoles: boolean
 }
 
 function getDecisionLabel(item: AccessReviewItem): string {
@@ -46,6 +48,7 @@ function getSnapshotPermission(item: AccessReviewItem) {
 
 function AccessReviewCampaignPage({
   canDecide,
+  canManageRoles,
 }: AccessReviewCampaignPageProps) {
   const { campaignId = '' } = useParams()
   const [retryKey, setRetryKey] = useState(0)
@@ -63,6 +66,8 @@ function AccessReviewCampaignPage({
   const [pendingItemId, setPendingItemId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [successMessage, setSuccessMessage] = useState<string | null>(null)
+  const [pendingRemediationItemId, setPendingRemediationItemId] =
+    useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -96,6 +101,7 @@ function AccessReviewCampaignPage({
       setActionError('اكتب سبباً لا يقل عن ١٠ أحرف قبل تسجيل توصية الإلغاء.')
       return
     }
+
     setPendingItemId(item.id)
     setActionError(null)
     setSuccessMessage(null)
@@ -116,6 +122,27 @@ function AccessReviewCampaignPage({
       setActionError('تعذر حفظ القرار. ربما سجّل مراجع آخر قراراً لهذا البند؛ أعد تحميل الحملة.')
     } finally {
       setPendingItemId(null)
+    }
+  }
+
+  async function remediate(item: AccessReviewItem) {
+    if (pendingRemediationItemId !== null) return
+    const confirmed = window.confirm(
+      'سيتم إزالة الصلاحية من مصادرها الحالية. إذا كانت موروثة من دور مشترك، فسيؤثر ذلك في جميع المستخدمين النشطين المسندين إلى الدور. هل تريد المتابعة؟',
+    )
+    if (!confirmed) return
+
+    setPendingRemediationItemId(item.id)
+    setActionError(null)
+    setSuccessMessage(null)
+    try {
+      await remediateAccessReviewItem(campaignId, item.id, true)
+      setSuccessMessage('تمت إزالة الصلاحية من مصادرها الحالية.')
+      setRetryKey((key) => key + 1)
+    } catch {
+      setActionError('تعذر تنفيذ المعالجة. تحقق من الصلاحيات الحالية ثم أعد تحميل الحملة.')
+    } finally {
+      setPendingRemediationItemId(null)
     }
   }
 
@@ -191,6 +218,16 @@ function AccessReviewCampaignPage({
                 <dd><bdi dir="ltr">{item.permissionId}</bdi></dd>
               </div>
               <div>
+                <dt>مصدر الصلاحية</dt>
+                <dd>
+                  {item.permissionSource === 'role'
+                    ? 'الدور'
+                    : item.permissionSource === 'direct'
+                      ? 'تعيين مباشر'
+                      : 'الدور وتعيين مباشر'}
+                </dd>
+              </div>
+              <div>
                 <dt>وصف الصلاحية بالعربية</dt>
                 <dd>
                   {getSnapshotPermission(item)?.description ??
@@ -218,6 +255,25 @@ function AccessReviewCampaignPage({
                 </div>
               )}
             </dl>
+            {item.decision === 'revoke_recommended' &&
+              item.remediationStatus === 'required' &&
+              (item.permissionSource === 'direct' || canManageRoles) && (
+                <button
+                  type="button"
+                  disabled={
+                    pendingRemediationItemId !== null ||
+                    pendingItemId !== null
+                  }
+                  onClick={() => void remediate(item)}
+                >
+                  {pendingRemediationItemId === item.id
+                    ? 'جارٍ تنفيذ المعالجة...'
+                    : 'تنفيذ المعالجة'}
+                </button>
+              )}
+            {item.remediationStatus === 'completed' && (
+              <p role="status">تمت إزالة الصلاحية فعلياً.</p>
+            )}
             {canDecide && item.decision === null && campaign.status !== 'completed' && (
               <div className="review-item-actions">
                 <button

@@ -5,7 +5,7 @@ import {
 import type {
   RolePermissions,
 } from '../data/rolePermissions'
-import type { UserRole } from '../data/users'
+import type { AssignableUserRole } from '../data/users'
 import type { PermissionId } from '../data/permissions'
 import { apiFetch, getApiErrorMessage } from './http'
 
@@ -36,7 +36,7 @@ export async function getRolePermissions(): Promise<RolePermissions> {
 }
 
 export async function updateRolePermissions(
-  role: UserRole,
+  role: AssignableUserRole,
   permissionIds: PermissionId[],
 ): Promise<void> {
   const response = await apiFetch(

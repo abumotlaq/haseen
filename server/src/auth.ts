@@ -1,6 +1,7 @@
 import { timingSafeEqual, randomBytes } from 'node:crypto'
 import type { Request, RequestHandler } from 'express'
 import type { Pool } from 'pg'
+import { loadEffectivePermissions } from './effectivePermissions.js'
 
 export interface AuthenticatedUser {
   id: string
@@ -33,16 +34,15 @@ export async function findAuthenticatedUser(
     return null
   }
 
-  const permissionResult = await pool.query<{ permission_id: string }>(
-    `SELECT permission_id
-     FROM role_permissions
-     WHERE role_name = $1`,
-    [user.role],
+  const permissions = await loadEffectivePermissions(
+    pool,
+    user.id,
+    user.role,
   )
 
   return {
     ...user,
-    permissions: permissionResult.rows.map((row) => row.permission_id),
+    permissions,
   }
 }
 

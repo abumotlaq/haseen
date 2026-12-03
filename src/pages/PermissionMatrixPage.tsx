@@ -3,8 +3,8 @@ import { useState } from 'react'
 import { permissions } from '../data/permissions'
 import type { PermissionId, PermissionResource } from '../data/permissions'
 
-import { userRoles } from '../data/users'
-import type { UserRole } from '../data/users'
+import { assignableUserRoles } from '../data/users'
+import type { AssignableUserRole } from '../data/users'
 
 import type { RolePermissions } from '../data/rolePermissions'
 import {
@@ -17,10 +17,10 @@ import {
 interface PermissionMatrixPageProps {
   rolePermissions: RolePermissions
   onTogglePermission: (
-    role: UserRole,
+    role: AssignableUserRole,
     permissionId: PermissionId,
   ) => void
-  pendingRole: UserRole | null
+  pendingRole: AssignableUserRole | null
   updateError: string | null
 }
 
@@ -214,7 +214,7 @@ function PermissionMatrixPage({
                 </tr>
               </thead>
               <tbody>
-                {userRoles.map((role) => (
+                {assignableUserRoles.map((role) => (
                   <tr className="group" key={role}>
                     <th
                       className="sticky right-0 z-10 border-b border-e border-haseen-divider bg-white px-4 py-3 text-start font-extrabold text-haseen-heading group-hover:bg-[#f7fafc]"

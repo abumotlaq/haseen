@@ -6,7 +6,7 @@ import type { AccessRequest } from '../data/accessRequests'
 import type { PermissionId } from '../data/permissions'
 import { rolePermissions as initialRolePermissions } from '../data/rolePermissions'
 import type { RolePermissions } from '../data/rolePermissions'
-import type { User, UserRole } from '../data/users'
+import type { AssignableUserRole, User } from '../data/users'
 
 function errorMessage(_error: unknown, fallback: string): string {
   return fallback
@@ -217,7 +217,7 @@ export function useApplicationData(
     retryRolePermissions: () =>
       setRolePermissionsLoadVersion((version) => version + 1),
     setRolePermissionsForRole: (
-      role: UserRole,
+      role: AssignableUserRole,
       permissionIds: PermissionId[],
     ) =>
       setRolePermissions((current) => ({

@@ -74,13 +74,44 @@ access requests.
    permissions for Administrator and Analyst according to their review roles.
    The migration is not run automatically; back up and verify the intended
    database before applying it.
-8. Account access can then be enabled from the user list by an administrator
-   with the existing `users.update` permission. For an active profile without
-   an authentication account, the application generates a one-time activation
-   link; for a profile with an account, it generates a password-reset link.
-   Links expire after one hour and must be delivered manually through a
-   trusted channel. Inactive profiles cannot receive or consume links.
-9. The following interactive utility remains available for local development
+8. Review and apply `migrations/005_account_access_audit_events.sql` after
+   verifying the same database. It registers account-access authorization and
+   fail-closed delivery events in the audit-log constraints. This migration is
+   not run automatically; back up and verify the intended database first.
+9. Account-access link requests require `users.update` and are checked against
+   the actor's current permissions while locking the actor, target user, and
+   role rows. Link issuance currently fails closed with HTTP 503: this project
+   has no verified-email data source or configured email delivery service, so
+   no token is generated or returned. Do not re-enable token issuance until a
+   trustworthy verified-recipient source and an approved email provider are
+   integrated. Delivery must happen only to that verified address, and failed
+   delivery must revoke the token atomically or use a transactional outbox.
+10. Review and apply `migrations/006_effective_permissions.sql` once, after
+   verifying the expected schema created by migrations 001-005. It adds
+   direct permission assignments, the external-entitlement permission
+   catalog, protected `SYSTEM_ADMIN` role support, access-review remediation
+   fields, and bootstrap audit fields. It is transactional but not
+   re-runnable after success. Do not apply it to an unverified database; do
+   not drop existing objects to retry a failed or partial migration.
+11. `SYSTEM_ADMIN` cannot be assigned or edited through normal APIs. For
+   controlled out-of-band bootstrap or recovery, use the interactive utility
+   only after migration 006 is installed:
+
+   ```powershell
+   $env:ALLOW_SYSTEM_ADMIN_BOOTSTRAP = "1"
+   pnpm exec tsx src/bootstrapSystemAdmin.ts
+   Remove-Item Env:ALLOW_SYSTEM_ADMIN_BOOTSTRAP
+   ```
+
+   The command requires development or production mode, an interactive
+   terminal, an active user with an authentication account, operator
+   attribution, a reason, and exact confirmation of the PostgreSQL database
+   and server address. It locks the target user and `SYSTEM_ADMIN` role,
+   grants that role all currently registered permissions, changes the user's
+   role, and writes the audit event in one transaction. Treat the opt-in
+   variable as a one-time operator action; never enable it in the application
+   service environment.
+12. The following interactive utility remains available for local development
    as an alternative to links. It provisions an account directly and should
    not be used to bypass activation-link authorization in the application:
 
@@ -95,7 +126,7 @@ access requests.
    another environment. Use an account whose existing role has the appropriate
    entries in `role_permissions`; no role or application user is created or
    changed.
-10. Start the API and frontend in separate terminals:
+13. Start the API and frontend in separate terminals:
 
    ```powershell
    pnpm dev
@@ -121,6 +152,25 @@ From the frontend root:
 pnpm test
 pnpm build
 ```
+
+## Production runtime
+
+Configure `NODE_ENV=production`, `PORT`, `SESSION_SECRET` (at least 32
+characters from a cryptographically secure generator), `DB_HOST`, `DB_PORT`,
+`DB_NAME`, `DB_USER`, and `DB_PASSWORD`. `DB_SSL` defaults to `true` in
+production and must remain enabled; PostgreSQL certificates are verified.
+Optional pool controls are `DB_POOL_MAX`, `DB_CONNECTION_TIMEOUT_MS`, and
+`DB_IDLE_TIMEOUT_MS`. Set `WEB_ORIGIN` to the exact HTTPS frontend origin.
+Set `TRUST_PROXY=1` only when requests arrive through a trusted reverse proxy.
+Do not expose database credentials or the session secret in logs or source
+control.
+
+`GET /api/health` is a liveness check. `GET /api/health/ready` performs a
+database check and returns `503` without disclosing connection details when the
+database is unavailable. On `SIGTERM` or `SIGINT`, the API stops its expiration
+scheduler, drains HTTP requests, closes the PostgreSQL pool, and force-closes
+remaining HTTP connections after ten seconds. Migrations remain an explicit
+operator action and are never run at startup.
 
 From `server`:
 

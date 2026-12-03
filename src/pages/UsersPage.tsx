@@ -1,12 +1,8 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { User, UserRole } from '../data/users'
+import { AccountAccessRequestError } from '../api/accountAccess'
 import {
-  AccountAccessRequestError,
-  type AccountAccessLink,
-} from '../api/accountAccess'
-import {
-  formatLocalDateTime,
   formatNumber,
   getRoleLabel,
   getSafeArabicErrorMessage,
@@ -19,7 +15,7 @@ interface UsersPageProps {
   canManageLoginAccess?: boolean;
   onGenerateAccountAccessLink?: (
     userId: string,
-  ) => Promise<AccountAccessLink>;
+  ) => Promise<void>;
 }
 
 function UsersPage({
@@ -37,13 +33,9 @@ function UsersPage({
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc')
   const [currentPage, setCurrentPage] = useState(1)
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all')
-  const [accountAccessLink, setAccountAccessLink] = useState<{
-    userId: string
-    value: AccountAccessLink
-  } | null>(null)
+  const [accountAccessSuccess, setAccountAccessSuccess] = useState(false)
   const [accountAccessError, setAccountAccessError] = useState<string | null>(null)
   const [pendingLinkUserId, setPendingLinkUserId] = useState<string | null>(null)
-  const [copiedLink, setCopiedLink] = useState(false)
 
   const pageSize = 5
 
@@ -94,31 +86,19 @@ function UsersPage({
   async function handleGenerateAccountAccessLink(userId: string) {
     if (!onGenerateAccountAccessLink) return
     setAccountAccessError(null)
-    setAccountAccessLink(null)
-    setCopiedLink(false)
+    setAccountAccessSuccess(false)
     setPendingLinkUserId(userId)
     try {
-      const value = await onGenerateAccountAccessLink(userId)
-      setAccountAccessLink({ userId, value })
+      await onGenerateAccountAccessLink(userId)
+      setAccountAccessSuccess(true)
     } catch (error) {
       setAccountAccessError(
-        error instanceof AccountAccessRequestError && error.status === 429
+        error instanceof AccountAccessRequestError
           ? error.message
           : 'تعذر إنشاء الرابط. تحقق من حالة المستخدم وصلاحياتك ثم حاول مجدداً.',
       )
     } finally {
       setPendingLinkUserId(null)
-    }
-  }
-
-  async function handleCopyLink(link: string) {
-    try {
-      await navigator.clipboard.writeText(link)
-      setCopiedLink(true)
-    } catch {
-      setAccountAccessError(
-        'تعذر نسخ الرابط تلقائياً. حدده وانسخه يدوياً.',
-      )
     }
   }
 
@@ -154,50 +134,14 @@ function UsersPage({
           {accountAccessError}
         </p>
       )}
-      {accountAccessLink && (
-        <section
+      {accountAccessSuccess && (
+        <p
           aria-live="polite"
-          className="grid min-w-0 gap-4 rounded-haseen-card border border-haseen-line bg-haseen-surface p-5 shadow-haseen-card"
+          className="m-0 rounded-control border border-haseen-teal/30 bg-haseen-teal-soft px-4 py-3 text-sm font-bold text-haseen-heading"
+          role="status"
         >
-          <h2 className="m-0 text-lg font-extrabold text-haseen-heading">
-            {accountAccessLink.value.purpose === 'activation'
-              ? 'رابط تفعيل دخول المستخدم'
-              : 'رابط إعادة تعيين كلمة المرور'}
-          </h2>
-          <p className="m-0 text-sm leading-7 text-haseen-muted">
-            هذا الرابط صالح للاستخدام مرة واحدة وينتهي في{' '}
-            {formatLocalDateTime(accountAccessLink.value.expiresAt)}.
-            أرسله للمستخدم عبر قناة موثوقة؛ لن تتمكن من عرضه مجدداً بعد إغلاقه.
-          </p>
-          <label className="text-sm font-bold text-haseen-heading" htmlFor="account-access-link">
-            رابط آمن لمرة واحدة
-          </label>
-          <input
-            className="min-w-0 rounded-control border border-haseen-line bg-haseen-gray-soft px-3 py-2 text-sm"
-            id="account-access-link"
-            type="text"
-            dir="ltr"
-            readOnly
-            value={accountAccessLink.value.link}
-            onFocus={(event) => event.currentTarget.select()}
-          />
-          <div className="flex flex-wrap gap-3">
-            <button
-              className="min-h-10 rounded-control border border-haseen-primary bg-haseen-primary px-4 py-2 font-bold text-white hover:border-haseen-primary-hover hover:bg-haseen-primary-hover focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[#68b6cc]"
-              type="button"
-              onClick={() => void handleCopyLink(accountAccessLink.value.link)}
-            >
-              {copiedLink ? 'تم نسخ الرابط' : 'نسخ الرابط'}
-            </button>
-            <button
-              className="min-h-10 rounded-control border border-haseen-line bg-white px-4 py-2 font-bold text-haseen-heading hover:border-haseen-primary focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[#68b6cc]"
-              type="button"
-              onClick={() => setAccountAccessLink(null)}
-            >
-              إخفاء الرابط
-            </button>
-          </div>
-        </section>
+          تم إرسال رابط آمن إلى البريد المعتمد للمستخدم.
+        </p>
       )}
 
       <section
@@ -378,7 +322,7 @@ function UsersPage({
                         }
                       >
                         {pendingLinkUserId === user.id
-                          ? 'جارٍ إنشاء الرابط...'
+                          ? 'جارٍ إرسال الرابط...'
                           : user.hasLoginAccess
                             ? 'إعادة تعيين كلمة المرور'
                             : 'تفعيل الدخول'}

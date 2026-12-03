@@ -7,6 +7,12 @@ export const auditEventTypes = [
   'access_review.campaign_created',
   'access_review.access_retained',
   'access_review.revocation_recommended',
+  'account_access.authorization_denied',
+  'account_access.delivery_unavailable',
+  'permission.assignment_granted',
+  'permission.assignment_revoked',
+  'access_review.remediation_completed',
+  'system_admin.bootstrap',
 ] as const
 
 export type AuditEventType = (typeof auditEventTypes)[number]
@@ -19,6 +25,7 @@ export interface AuditLogEntry {
   targetRequestId: string
   targetType: string
   targetId: string
+  reason: string | null
   occurredAt: string
 }
 

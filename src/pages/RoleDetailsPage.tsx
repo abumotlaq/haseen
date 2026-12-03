@@ -1,5 +1,6 @@
 import { Link, useParams } from 'react-router-dom'
-import type { User, UserRole } from '../data/users'
+import { assignableUserRoles } from '../data/users'
+import type { AssignableUserRole, User } from '../data/users'
 import type { PermissionId } from '../data/permissions'
 import type { RolePermissions } from '../data/rolePermissions'
 import { permissions } from '../data/permissions'
@@ -15,21 +16,13 @@ interface RoleDetailsPageProps {
   users: User[]
   rolePermissions: RolePermissions
   onTogglePermission: (
-    role: UserRole,
+    role: AssignableUserRole,
     permissionId: PermissionId,
   ) => void
   canUpdatePermissions: boolean
-  pendingRole: UserRole | null
+  pendingRole: AssignableUserRole | null
   updateError: string | null
 }
-
-const roles: UserRole[] = [
-  'Administrator',
-  'Manager',
-  'Developer',
-  'Analyst',
-  'Viewer',
-]
 
 function RoleDetailsPage({
   users,
@@ -41,7 +34,7 @@ function RoleDetailsPage({
 }: RoleDetailsPageProps) {
   const { roleName } = useParams()
 
-  const role = roles.find((item) => item === roleName)
+  const role = assignableUserRoles.find((item) => item === roleName)
 
   if (!role) {
     return (

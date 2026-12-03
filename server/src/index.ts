@@ -16,16 +16,23 @@ import {
 } from './auth.js'
 import { insertAuditEvent, withTransaction } from './auditLog.js'
 import type { AuditEventType } from './auditLog.js'
+import { authorizeRoleAssignment } from './roleAssignmentAuthorization.js'
+import { loadEffectivePermissions } from './effectivePermissions.js'
 import {
   createAccessReviewCampaign,
   getAccessReviewCampaign,
   listAccessReviewCampaigns,
+  remediateAccessReviewDecision,
   recordAccessReviewDecision,
 } from './accessReviews.js'
 import type { AccessReviewCampaignStatus } from './accessReviews.js'
-import { isRequestableEntitlement } from '../../shared/resourceCatalog.js'
 import {
-  protectedAccountAccessRouter,
+  isRequestableEntitlement,
+  resolveEntitlement,
+} from '../../shared/resourceCatalog.js'
+import { authorizePermissionGrant } from './permissionAssignments.js'
+import {
+  createProtectedAccountAccessRouter,
   publicAccountAccessRouter,
 } from './features/accountAccess/routes.js'
 
@@ -35,6 +42,9 @@ type UserRole =
   | 'Developer'
   | 'Analyst'
   | 'Viewer'
+  | 'SYSTEM_ADMIN'
+
+type EditableRole = Exclude<UserRole, 'SYSTEM_ADMIN'>
 
 type UserStatus = 'active' | 'inactive'
 
@@ -75,6 +85,7 @@ interface DbAuditLogRow {
   target_request_id: string | null
   target_type: string | null
   target_id: string | null
+  reason: string | null
   occurred_at: Date
 }
 
@@ -87,6 +98,12 @@ const auditEventTypes: readonly AuditEventType[] = [
   'access_review.campaign_created',
   'access_review.access_retained',
   'access_review.revocation_recommended',
+  'account_access.authorization_denied',
+  'account_access.delivery_unavailable',
+  'permission.assignment_granted',
+  'permission.assignment_revoked',
+  'access_review.remediation_completed',
+  'system_admin.bootstrap',
 ]
 const auditEventTypeSet = new Set<string>(auditEventTypes)
 const accessReviewCampaignStatuses = new Set<AccessReviewCampaignStatus>([
@@ -144,9 +161,32 @@ export function createApp(
 const pool = database
 const app = express()
 const sessionSecret = options.sessionSecret ?? process.env.SESSION_SECRET
+const webOrigin = process.env.WEB_ORIGIN ?? 'http://localhost:5173'
 
 if (!sessionSecret || sessionSecret.length < 32) {
   throw new Error('SESSION_SECRET must contain at least 32 characters.')
+}
+let parsedWebOrigin: URL
+try {
+  parsedWebOrigin = new URL(webOrigin)
+} catch {
+  throw new Error('WEB_ORIGIN must be a valid origin URL.')
+}
+if (
+  parsedWebOrigin.origin !== webOrigin ||
+  (process.env.NODE_ENV === 'production' &&
+    parsedWebOrigin.protocol !== 'https:')
+) {
+  throw new Error(
+    'WEB_ORIGIN must be a bare origin and use HTTPS in production.',
+  )
+}
+if (
+  process.env.TRUST_PROXY !== undefined &&
+  process.env.TRUST_PROXY !== '0' &&
+  process.env.TRUST_PROXY !== '1'
+) {
+  throw new Error('TRUST_PROXY must be either 0 or 1.')
 }
 if (process.env.TRUST_PROXY === '1') {
   app.set('trust proxy', 1)
@@ -154,7 +194,7 @@ if (process.env.TRUST_PROXY === '1') {
 
 app.use(
   cors({
-    origin: process.env.WEB_ORIGIN ?? 'http://localhost:5173',
+    origin: webOrigin,
     credentials: true,
   }),
 )
@@ -329,6 +369,16 @@ app.get('/api/health', (_req, res) => {
   })
 })
 
+app.get('/api/health/ready', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1')
+    return res.status(200).json({ status: 'ready' })
+  } catch (error) {
+    console.error('Readiness check failed:', error)
+    return res.status(503).json({ status: 'unavailable' })
+  }
+})
+
 app.use('/api', publicAccountAccessRouter)
 
 app.use('/api', async (request, response, next) => {
@@ -360,7 +410,7 @@ app.use('/api', (request, response, next) => {
   csrfGuard(request, response, next)
 })
 
-app.use('/api', protectedAccountAccessRouter)
+app.use('/api', createProtectedAccountAccessRouter(pool))
 
 app.get('/api/users', requirePermission('users.read'), async (_req, res) => {
   try {
@@ -418,19 +468,60 @@ app.post('/api/users', requirePermission('users.create'), async (req, res) => {
     })
   }
 
+  const actor = req.authUser
+  if (!actor) {
+    return res.status(401).json({
+      message: 'Authentication required.',
+    })
+  }
+
   try {
     const id = randomUUID()
+    const outcome = await withTransaction(pool, async (client) => {
+      const authorization = await authorizeRoleAssignment(
+        client,
+        actor.id,
+        'users.create',
+        role,
+      )
+      if (authorization.kind !== 'allowed') {
+        return authorization
+      }
 
-    const result = await pool.query<DbUser>(
-      `INSERT INTO users (id, name, email, role, status)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, name, email, role, status`,
-      [id, name.trim(), email.trim(), role, status],
-    )
+      const result = await client.query<DbUser>(
+        `INSERT INTO users (id, name, email, role, status)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, name, email, role, status`,
+        [id, name.trim(), email.trim(), role, status],
+      )
+      return {
+        kind: 'created' as const,
+        user: result.rows[0]!,
+      }
+    })
+
+    if (outcome.kind === 'actor_not_found') {
+      return res.status(401).json({
+        message: 'Authentication required.',
+      })
+    }
+    if (outcome.kind === 'role_not_found') {
+      return res.status(400).json({
+        message: 'Invalid user data.',
+      })
+    }
+    if (outcome.kind === 'forbidden') {
+      return res.status(403).json({
+        message: 'Cannot assign a role with permissions you do not have.',
+      })
+    }
+    if (outcome.kind !== 'created') {
+      throw new Error('Unexpected user creation authorization result.')
+    }
 
     return res.status(201).json({
       user: {
-        ...result.rows[0],
+        ...outcome.user,
         hasLoginAccess: false,
       },
     })
@@ -484,8 +575,33 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
     })
   }
 
+  const actor = req.authUser
+  if (!actor) {
+    return res.status(401).json({
+      message: 'Authentication required.',
+    })
+  }
+  const targetUserId = req.params.id
+  if (typeof targetUserId !== 'string') {
+    return res.status(400).json({
+      message: 'Invalid user ID.',
+    })
+  }
+
   try {
-    const result = await withTransaction(pool, async (client) => {
+    const outcome = await withTransaction(pool, async (client) => {
+      const authorization = await authorizeRoleAssignment(
+        client,
+        actor.id,
+        'users.update',
+        role,
+        targetUserId,
+        status === 'active',
+      )
+      if (authorization.kind !== 'allowed') {
+        return authorization
+      }
+
       const updated = await client.query<DbUser>(
         `UPDATE users
          SET name = $1,
@@ -494,34 +610,59 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
              status = $4
          WHERE id = $5
          RETURNING id, name, email, role, status`,
-        [name.trim(), email.trim(), role, status, req.params.id],
+        [name.trim(), email.trim(), role, status, targetUserId],
       )
-      if (updated.rows[0]?.status === 'inactive') {
+      const user = updated.rows[0]
+      if (!user) {
+        return { kind: 'target_user_not_found' as const }
+      }
+      if (user.status === 'inactive') {
         await client.query(
           `UPDATE account_access_tokens
            SET used_at = NOW()
            WHERE user_id = $1 AND used_at IS NULL`,
-          [req.params.id],
+          [targetUserId],
         )
       }
-      return updated
+      return { kind: 'updated' as const, user }
     })
 
-    if (result.rows.length === 0) {
+    if (outcome.kind === 'actor_not_found') {
+      return res.status(401).json({
+        message: 'Authentication required.',
+      })
+    }
+    if (
+      outcome.kind === 'target_user_not_found'
+    ) {
       return res.status(404).json({
         message: 'User not found.',
       })
+    }
+    if (outcome.kind === 'role_not_found') {
+      return res.status(400).json({
+        message: 'Invalid user data.',
+      })
+    }
+    if (outcome.kind === 'forbidden') {
+      return res.status(403).json({
+        message:
+          'Cannot assign or reactivate a role with permissions you do not have.',
+      })
+    }
+    if (outcome.kind !== 'updated') {
+      throw new Error('Unexpected user update authorization result.')
     }
 
     const accountResult = await pool.query<{ exists: boolean }>(
       `SELECT EXISTS (
          SELECT 1 FROM auth_accounts WHERE user_id = $1
        ) AS exists`,
-      [req.params.id],
+      [targetUserId],
     )
     return res.status(200).json({
       user: {
-        ...result.rows[0],
+        ...outcome.user,
         hasLoginAccess: accountResult.rows[0]?.exists ?? false,
       },
     })
@@ -548,20 +689,39 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
 
 app.delete('/api/users/:id', requirePermission('users.delete'), async (req, res) => {
   try {
-    const result = await pool.query(
-      'DELETE FROM users WHERE id = $1 RETURNING id',
-      [req.params.id],
-    )
+    const outcome = await withTransaction(pool, async (client) => {
+      const target = await client.query<{ role: UserRole }>(
+        'SELECT role FROM users WHERE id = $1 FOR UPDATE',
+        [req.params.id],
+      )
+      if (!target.rows[0]) return { kind: 'missing' as const }
+      if (target.rows[0].role === 'SYSTEM_ADMIN') {
+        return { kind: 'protected' as const }
+      }
 
-    if (result.rows.length === 0) {
+      const result = await client.query(
+        'DELETE FROM users WHERE id = $1 RETURNING id',
+        [req.params.id],
+      )
+      return result.rows.length === 0
+        ? { kind: 'missing' as const }
+        : { kind: 'deleted' as const, id: result.rows[0].id }
+    })
+
+    if (outcome.kind === 'missing') {
       return res.status(404).json({
         message: 'User not found.',
+      })
+    }
+    if (outcome.kind === 'protected') {
+      return res.status(403).json({
+        message: 'SYSTEM_ADMIN accounts require the out-of-band recovery process.',
       })
     }
 
     return res.status(200).json({
       message: 'User deleted successfully.',
-      id: result.rows[0].id,
+      id: outcome.id,
     })
   } catch (error) {
     console.error('Failed to delete user:', error)
@@ -576,7 +736,7 @@ app.get(
   '/api/role-permissions',
   requirePermission('roles.read'),
   async (_req, res) => {
-  type RoleName = UserRole
+  type RoleName = EditableRole
 
   const rolePermissions: Record<RoleName, string[]> = {
     Administrator: [],
@@ -597,6 +757,7 @@ app.get(
         ON roles.name = role_permissions.role_name
       INNER JOIN permissions
         ON permissions.id = role_permissions.permission_id
+      WHERE roles.name <> 'SYSTEM_ADMIN'
       ORDER BY role_permissions.role_name, role_permissions.permission_id
     `)
 
@@ -661,18 +822,14 @@ app.put(
     })
   }
 
+  const actor = req.authUser
+  if (!actor) {
+    return res.status(401).json({
+      message: 'Authentication required.',
+    })
+  }
+
   try {
-    const roleResult = await pool.query(
-      'SELECT name FROM roles WHERE name = $1',
-      [roleName],
-    )
-
-    if (roleResult.rows.length === 0) {
-      return res.status(404).json({
-        message: 'Role not found.',
-      })
-    }
-
     const permissionsResult = await pool.query(
       'SELECT id FROM permissions WHERE id = ANY($1::text[])',
       [permissionIds],
@@ -688,6 +845,68 @@ app.put(
 
     try {
       await client.query('BEGIN')
+
+      const actorResult = await client.query<{ role: string }>(
+        `SELECT role
+         FROM users
+         WHERE id = $1 AND status = 'active'
+         FOR UPDATE`,
+        [actor.id],
+      )
+      const actorRole = actorResult.rows[0]?.role
+      if (!actorRole) {
+        await client.query('ROLLBACK')
+        return res.status(401).json({
+          message: 'Authentication required.',
+        })
+      }
+
+      const rolesToLock = [...new Set([actorRole, roleName])].sort()
+      const lockedRoles = await client.query<{ name: string }>(
+        `SELECT name
+         FROM roles
+         WHERE name = ANY($1::text[])
+         ORDER BY name
+         FOR UPDATE`,
+        [rolesToLock],
+      )
+      if (!lockedRoles.rows.some((row) => row.name === roleName)) {
+        await client.query('ROLLBACK')
+        return res.status(404).json({
+          message: 'Role not found.',
+        })
+      }
+
+      const actorPermissions = new Set(
+        await loadEffectivePermissions(client, actor.id, actorRole),
+      )
+      if (!actorPermissions.has('roles.update')) {
+        await client.query('ROLLBACK')
+        return res.status(403).json({ message: 'Permission denied.' })
+      }
+
+      const targetPermissionsResult = await client.query<{
+        permission_id: string
+      }>(
+        `SELECT permission_id
+         FROM role_permissions
+         WHERE role_name = $1`,
+        [roleName],
+      )
+      const existingTargetPermissions = new Set(
+        targetPermissionsResult.rows.map((row) => row.permission_id),
+      )
+      const unauthorizedGrant = permissionIds.some(
+        (permissionId) =>
+          !existingTargetPermissions.has(permissionId) &&
+          !actorPermissions.has(permissionId),
+      )
+      if (unauthorizedGrant) {
+        await client.query('ROLLBACK')
+        return res.status(403).json({
+          message: 'Cannot grant permissions you do not have.',
+        })
+      }
 
       await client.query(
         'DELETE FROM role_permissions WHERE role_name = $1',
@@ -766,7 +985,7 @@ app.get(
         ),
         pool.query<DbAuditLogRow>(
           `SELECT id, event_type, actor_id, actor_name,
-                   target_request_id, target_type, target_id, occurred_at
+                   target_request_id, target_type, target_id, reason, occurred_at
            FROM audit_logs
            WHERE ($1::text IS NULL OR event_type = $1)
            ORDER BY occurred_at DESC, id DESC
@@ -790,6 +1009,7 @@ app.get(
             targetRequestId: targetId,
             targetType: row.target_type ?? 'access_request',
             targetId,
+            reason: row.reason ?? null,
             occurredAt: row.occurred_at.toISOString(),
           }
         }),
@@ -957,6 +1177,70 @@ app.post(
       return res.status(500).json({
         message: 'Failed to record access review decision.',
       })
+    }
+  },
+)
+
+app.post(
+  '/api/access-reviews/:campaignId/items/:itemId/remediate',
+  requirePermission('access-reviews.read'),
+  requirePermission('access-reviews.approve'),
+  async (req, res) => {
+    const { campaignId, itemId } = req.params
+    const body: unknown = req.body
+    if (
+      typeof campaignId !== 'string' ||
+      !uuidPattern.test(campaignId) ||
+      typeof itemId !== 'string' ||
+      !uuidPattern.test(itemId) ||
+      typeof body !== 'object' ||
+      body === null ||
+      !('confirmRoleRemoval' in body) ||
+      typeof body.confirmRoleRemoval !== 'boolean'
+    ) {
+      return res.status(400).json({ message: 'Invalid remediation request.' })
+    }
+
+    const actor = req.authUser
+    if (!actor) {
+      return res.status(401).json({ message: 'Authentication required.' })
+    }
+
+    try {
+      const result = await remediateAccessReviewDecision(pool, {
+        campaignId,
+        itemId,
+        actor: { id: actor.id, name: actor.name },
+        confirmRoleRemoval: body.confirmRoleRemoval,
+      })
+      switch (result.kind) {
+        case 'not_found':
+          return res.status(404).json({ message: 'Access review campaign not found.' })
+        case 'item_not_found':
+          return res.status(404).json({ message: 'Review item not found.' })
+        case 'not_recommended':
+        case 'already_completed':
+          return res.status(409).json({ message: 'This item has no pending remediation.' })
+        case 'actor_not_found':
+          return res.status(401).json({ message: 'Authentication required.' })
+        case 'target_user_not_found':
+          return res.status(404).json({ message: 'Target user not found.' })
+        case 'role_not_found':
+          return res.status(409).json({ message: 'A required role is no longer available.' })
+        case 'forbidden':
+          return res.status(403).json({ message: 'You are not authorized to remediate this access.' })
+        case 'confirmation_required':
+          return res.status(409).json({
+            code: 'ACCESS_REVIEW_ROLE_REMOVAL_CONFIRMATION_REQUIRED',
+            affectedUserCount: result.affectedUserCount,
+            message: 'Removing this permission from its shared role affects every active user with that role.',
+          })
+        case 'completed':
+          return res.status(200).json({ item: result.item })
+      }
+    } catch (error) {
+      console.error('Failed to remediate access review item:', error)
+      return res.status(500).json({ message: 'Failed to remediate access review item.' })
     }
   },
 )
@@ -1175,122 +1459,203 @@ app.patch(
   '/api/access-requests/:id/review',
   requirePermission('access-requests.approve'),
   async (req, res) => {
-  const { decision } = req.body ?? {}
+    const { decision } = req.body ?? {}
 
-  if (decision !== 'approve' && decision !== 'reject') {
-    return res.status(400).json({
-      message: 'Invalid review data.',
-    })
-  }
-
-  try {
-    const actor = req.authUser
-    if (!actor) {
-      return res.status(401).json({
-        message: 'Authentication required.',
+    if (decision !== 'approve' && decision !== 'reject') {
+      return res.status(400).json({
+        message: 'Invalid review data.',
       })
     }
 
-    const newStatus = decision === 'approve' ? 'approved' : 'rejected'
-
-    const outcome = await withTransaction(pool, async (client) => {
-      const result = await client.query<DbAccessRequestRow>(
-        `UPDATE access_requests
-         SET status = $1,
-             reviewed_by = $2,
-             reviewed_at = NOW(),
-             expires_at = CASE
-               WHEN $1 = 'approved'
-               THEN NOW() + requested_duration_hours * INTERVAL '1 hour'
-               ELSE NULL
-             END
-         WHERE id = $3
-           AND status = 'pending'
-         RETURNING
-           id,
-           requester_id,
-           entitlement_id,
-           reason,
-           requested_at,
-           requested_duration_hours,
-           status,
-           reviewed_by,
-           reviewed_at,
-           expires_at,
-           cancelled_at`,
-        [newStatus, actor.id, req.params.id],
-      )
-
-      const updatedRequest = result.rows[0]
-      if (!updatedRequest) {
-        const existingRequest = await client.query(
-          'SELECT id FROM access_requests WHERE id = $1',
-          [req.params.id],
-        )
-        return existingRequest.rows.length === 0
-          ? { kind: 'missing' as const }
-          : { kind: 'conflict' as const }
+    try {
+      const actor = req.authUser
+      if (!actor) {
+        return res.status(401).json({
+          message: 'Authentication required.',
+        })
       }
 
-      await insertAuditEvent(client, {
-        eventType: decision === 'approve'
-          ? 'request.approved'
-          : 'request.rejected',
-        actorId: actor.id,
-        actorName: actor.name,
-        targetRequestId: updatedRequest.id,
-      })
-      return { kind: 'updated' as const, row: updatedRequest }
-    })
+      const outcome = await withTransaction(pool, async (client) => {
+        const requestResult = await client.query<DbAccessRequestRow>(
+          `SELECT id, requester_id, entitlement_id, reason, requested_at,
+                  requested_duration_hours, status, reviewed_by, reviewed_at,
+                  expires_at, cancelled_at
+           FROM access_requests
+           WHERE id = $1
+           FOR UPDATE`,
+          [req.params.id],
+        )
+        const accessRequest = requestResult.rows[0]
+        if (!accessRequest) return { kind: 'missing' as const }
+        if (accessRequest.status !== 'pending') {
+          return { kind: 'conflict' as const }
+        }
+        if (accessRequest.requester_id === actor.id) {
+          return { kind: 'forbidden' as const }
+        }
 
-    if (outcome.kind === 'missing') {
-      return res.status(404).json({
-        message: 'Access request not found.',
+        const entitlement = resolveEntitlement(accessRequest.entitlement_id)
+        if (
+          !entitlement.entitlement ||
+          !entitlement.entitlement.permissionId ||
+          !isRequestableEntitlement(accessRequest.entitlement_id)
+        ) {
+          return { kind: 'invalid_entitlement' as const }
+        }
+
+        if (decision === 'approve') {
+          const authorization = await authorizePermissionGrant(
+            client,
+            actor.id,
+            accessRequest.requester_id,
+            entitlement.entitlement.permissionId,
+          )
+          if (authorization.kind !== 'allowed') {
+            return authorization
+          }
+        } else {
+          const authorization = await authorizeRoleAssignment(
+            client,
+            actor.id,
+            'access-requests.approve',
+            undefined,
+            accessRequest.requester_id,
+          )
+          if (authorization.kind !== 'allowed') {
+            return authorization
+          }
+        }
+
+        const newStatus = decision === 'approve' ? 'approved' : 'rejected'
+        const updatedResult = await client.query<DbAccessRequestRow>(
+          `UPDATE access_requests
+           SET status = $1,
+               reviewed_by = $2,
+               reviewed_at = NOW(),
+               expires_at = CASE
+                 WHEN $1 = 'approved'
+                 THEN NOW() + requested_duration_hours * INTERVAL '1 hour'
+                 ELSE NULL
+               END
+           WHERE id = $3 AND status = 'pending'
+           RETURNING id, requester_id, entitlement_id, reason, requested_at,
+                     requested_duration_hours, status, reviewed_by, reviewed_at,
+                     expires_at, cancelled_at`,
+          [newStatus, actor.id, req.params.id],
+        )
+        const updatedRequest = updatedResult.rows[0]
+        if (!updatedRequest) return { kind: 'conflict' as const }
+
+        let assignmentId: string | null = null
+        if (decision === 'approve') {
+          assignmentId = randomUUID()
+          await client.query(
+            `INSERT INTO user_permission_assignments (
+               id, user_id, permission_id, grant_type, starts_at, expires_at,
+               granted_by, source_access_request_id
+             )
+             VALUES ($1, $2, $3, 'temporary', NOW(), $4, $5, $6)`,
+            [
+              assignmentId,
+              updatedRequest.requester_id,
+              entitlement.entitlement.permissionId,
+              updatedRequest.expires_at,
+              actor.id,
+              updatedRequest.id,
+            ],
+          )
+        }
+
+        await insertAuditEvent(client, {
+          eventType: decision === 'approve'
+            ? 'request.approved'
+            : 'request.rejected',
+          actorId: actor.id,
+          actorName: actor.name,
+          targetRequestId: updatedRequest.id,
+        })
+        if (assignmentId) {
+          await insertAuditEvent(client, {
+            eventType: 'permission.assignment_granted',
+            actorId: actor.id,
+            actorName: actor.name,
+            targetType: 'permission_assignment',
+            targetId: assignmentId,
+          })
+        }
+        return { kind: 'updated' as const, row: updatedRequest }
+      })
+
+      if (outcome.kind === 'missing') {
+        return res.status(404).json({
+          message: 'Access request not found.',
+        })
+      }
+      if (outcome.kind === 'conflict' || outcome.kind === 'already_effective') {
+        return res.status(409).json({
+          message: 'The request cannot be reviewed in its current state.',
+        })
+      }
+      if (
+        outcome.kind === 'actor_not_found' ||
+        outcome.kind === 'target_user_not_found'
+      ) {
+        return res.status(401).json({
+          message: 'Authentication required or requester is inactive.',
+        })
+      }
+      if (outcome.kind === 'role_not_found') {
+        return res.status(409).json({
+          message: 'A required role is no longer available.',
+        })
+      }
+      if (outcome.kind === 'forbidden') {
+        return res.status(403).json({
+          message: 'You cannot review your own request or grant this permission.',
+        })
+      }
+      if (outcome.kind === 'invalid_entitlement') {
+        return res.status(409).json({
+          message: 'The requested entitlement is no longer available.',
+        })
+      }
+      if (outcome.kind !== 'updated') {
+        throw new Error('Unexpected access request review result.')
+      }
+
+      const row = outcome.row
+      const base = {
+        id: row.id,
+        requesterId: row.requester_id,
+        entitlementId: row.entitlement_id,
+        reason: row.reason,
+        requestedAt: row.requested_at.toISOString(),
+        requestedDurationHours: row.requested_duration_hours,
+        reviewedBy: row.reviewed_by!,
+        reviewedAt: row.reviewed_at!.toISOString(),
+      }
+      return decision === 'approve'
+        ? res.status(200).json({
+            request: {
+              ...base,
+              status: 'approved' as const,
+              expiresAt: row.expires_at!.toISOString(),
+            },
+          })
+        : res.status(200).json({
+            request: {
+              ...base,
+              status: 'rejected' as const,
+            },
+          })
+    } catch (error) {
+      console.error('Failed to review access request:', error)
+      return res.status(500).json({
+        message: 'Failed to review access request.',
       })
     }
-    if (outcome.kind === 'conflict') {
-      return res.status(409).json({
-        message: 'Only pending requests can be reviewed.',
-      })
-    }
-
-    const row = outcome.row
-
-    const base = {
-      id: row.id,
-      requesterId: row.requester_id,
-      entitlementId: row.entitlement_id,
-      reason: row.reason,
-      requestedAt: row.requested_at.toISOString(),
-      requestedDurationHours: row.requested_duration_hours,
-      reviewedBy: row.reviewed_by!,
-      reviewedAt: row.reviewed_at!.toISOString(),
-    }
-
-    if (decision === 'approve') {
-      return res.status(200).json({
-        request: {
-          ...base,
-          status: 'approved' as const,
-          expiresAt: row.expires_at!.toISOString(),
-        },
-      })
-    }
-
-    return res.status(200).json({
-      request: {
-        ...base,
-        status: 'rejected' as const,
-      },
-    })
-  } catch (error) {
-    console.error('Failed to review access request:', error)
-
-    return res.status(500).json({
-      message: 'Failed to review access request.',
-    })
-  }
-})
+  },
+)
 
 
 

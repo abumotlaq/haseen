@@ -20,6 +20,7 @@ export interface Resource {
 export interface Entitlement {
   id: string
   resourceId: string
+  permissionId: string
   name: string
   description: string
   riskLevel: RiskLevel
@@ -73,6 +74,7 @@ export const entitlements: Entitlement[] = [
   {
     id: 'hr-employee-records-read',
     resourceId: 'hr-system',
+    permissionId: 'external-entitlements.hr-employee-records-read',
     name: 'عرض سجلات الموظفين',
     description: 'استعراض سجلات الموظفين في نظام الموارد البشرية.',
     riskLevel: 'medium',
@@ -81,6 +83,7 @@ export const entitlements: Entitlement[] = [
   {
     id: 'hr-employee-records-update',
     resourceId: 'hr-system',
+    permissionId: 'external-entitlements.hr-employee-records-update',
     name: 'تعديل سجلات الموظفين',
     description: 'تعديل سجلات الموظفين في نظام الموارد البشرية.',
     riskLevel: 'high',
@@ -89,6 +92,7 @@ export const entitlements: Entitlement[] = [
   {
     id: 'application-admin',
     resourceId: 'application-platform',
+    permissionId: 'external-entitlements.application-admin',
     name: 'إدارة التطبيقات',
     description: 'إدارة إعدادات التطبيقات وضوابط الوصول الإدارية.',
     riskLevel: 'high',
@@ -97,6 +101,7 @@ export const entitlements: Entitlement[] = [
   {
     id: 'production-server-shell',
     resourceId: 'production-server-01',
+    permissionId: 'external-entitlements.production-server-shell',
     name: 'الوصول إلى واجهة أوامر الإنتاج',
     description: 'الوصول إلى واجهة أوامر خادم الإنتاج.',
     riskLevel: 'critical',
@@ -105,6 +110,7 @@ export const entitlements: Entitlement[] = [
   {
     id: 'finance-reports-read',
     resourceId: 'finance-reporting-db',
+    permissionId: 'external-entitlements.finance-reports-read',
     name: 'عرض التقارير المالية',
     description: 'استعراض البيانات المستخدمة في التقارير المالية.',
     riskLevel: 'medium',
@@ -113,6 +119,7 @@ export const entitlements: Entitlement[] = [
   {
     id: 'finance-database-admin',
     resourceId: 'finance-reporting-db',
+    permissionId: 'external-entitlements.finance-database-admin',
     name: 'إدارة قاعدة البيانات المالية',
     description: 'تنفيذ العمليات الإدارية على قاعدة البيانات المالية.',
     riskLevel: 'critical',

@@ -1,4 +1,4 @@
-export const userRoles = [
+export const assignableUserRoles = [
   'Administrator',
   'Manager',
   'Developer',
@@ -6,6 +6,9 @@ export const userRoles = [
   'Viewer',
 ] as const
 
+export const userRoles = [...assignableUserRoles, 'SYSTEM_ADMIN'] as const
+
+export type AssignableUserRole = (typeof assignableUserRoles)[number]
 export type UserRole = (typeof userRoles)[number]
 
 export const userStatuses = ['active', 'inactive'] as const

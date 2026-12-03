@@ -10,6 +10,12 @@ export type AuditEventType =
   | 'access_review.campaign_created'
   | 'access_review.access_retained'
   | 'access_review.revocation_recommended'
+  | 'account_access.authorization_denied'
+  | 'account_access.delivery_unavailable'
+  | 'permission.assignment_granted'
+  | 'permission.assignment_revoked'
+  | 'access_review.remediation_completed'
+  | 'system_admin.bootstrap'
 
 export interface AuditEvent {
   eventType: AuditEventType
@@ -18,6 +24,7 @@ export interface AuditEvent {
   targetRequestId?: string
   targetType?: string
   targetId?: string
+  reason?: string
 }
 
 export async function withTransaction<T>(
@@ -55,9 +62,10 @@ export async function insertAuditEvent(
        actor_name,
       target_request_id,
       target_type,
-      target_id
+      target_id,
+      reason
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
     [
      randomUUID(),
      event.eventType,
@@ -66,6 +74,7 @@ export async function insertAuditEvent(
      event.targetRequestId ?? null,
      event.targetType ?? null,
      event.targetId ?? null,
+     event.reason ?? null,
     ],
   )
 }

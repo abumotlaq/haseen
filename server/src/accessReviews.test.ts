@@ -4,6 +4,7 @@ import type { Pool } from 'pg'
 import {
   createAccessReviewCampaign,
   recordAccessReviewDecision,
+  remediateAccessReviewDecision,
 } from './accessReviews.js'
 import type { AccessReviewDecision } from './accessReviews.js'
 
@@ -21,10 +22,26 @@ interface FakeItem {
   fields: Record<string, unknown>
 }
 
+interface FakeUser {
+  id: string
+  role: string
+  status: 'active' | 'inactive'
+}
+
+interface FakeAssignment {
+  id: string
+  userId: string
+  permissionId: string
+  revoked: boolean
+}
+
 interface FakeState {
   campaign: FakeCampaign | null
   items: FakeItem[]
   snapshots: Array<Record<string, unknown>>
+  users: FakeUser[]
+  roleAssignments: Record<string, string[]>
+  directAssignments: FakeAssignment[]
   auditEvents: Array<{ type: string; actorId: string | null; targetId: string | null }>
   lastSnapshotQuery: string
   auditWriteFails: boolean
@@ -47,6 +64,15 @@ function makePool(state: FakeState): Pool {
         ...item,
         fields: { ...item.fields },
       }))
+      let originalRoleAssignments = Object.fromEntries(
+        Object.entries(state.roleAssignments).map(([role, permissions]) => [
+          role,
+          [...permissions],
+        ]),
+      )
+      let originalDirectAssignments = state.directAssignments.map(
+        (assignment) => ({ ...assignment }),
+      )
       const pendingAuditEvents: FakeState['auditEvents'] = []
       return {
         async query(sql: string, values: unknown[] = []) {
@@ -57,6 +83,15 @@ function makePool(state: FakeState): Pool {
               ...item,
               fields: { ...item.fields },
             }))
+            originalRoleAssignments = Object.fromEntries(
+              Object.entries(state.roleAssignments).map(([role, permissions]) => [
+                role,
+                [...permissions],
+              ]),
+            )
+            originalDirectAssignments = state.directAssignments.map(
+              (assignment) => ({ ...assignment }),
+            )
             return { rows: [], rowCount: 0 }
           }
           if (query === 'COMMIT') {
@@ -67,6 +102,8 @@ function makePool(state: FakeState): Pool {
             pendingAuditEvents.length = 0
             state.campaign = originalCampaign
             state.items = originalItems
+            state.roleAssignments = originalRoleAssignments
+            state.directAssignments = originalDirectAssignments
             return { rows: [], rowCount: 0 }
           }
           if (query.includes('INSERT INTO access_review_campaigns')) {
@@ -113,11 +150,13 @@ function makePool(state: FakeState): Pool {
                 permission_description: values[8],
                 permission_resource: values[9],
                 permission_action: values[10],
+                permission_source: values[11],
                 reason: null,
                 reviewer_id: null,
                 reviewer_name: null,
                 decided_at: null,
                 remediation_status: null,
+                remediation_completed_at: null,
               },
             })
             return { rows: [], rowCount: 1 }
@@ -147,8 +186,116 @@ function makePool(state: FakeState): Pool {
                 candidate.id === values[0] && candidate.campaignId === values[1],
             )
             return {
-              rows: item ? [{ id: item.id, decision: item.decision }] : [],
+              rows: item
+                ? [{
+                    id: item.id,
+                    decision: item.decision,
+                    ...item.fields,
+                  }]
+                : [],
               rowCount: item ? 1 : 0,
+            }
+          }
+          if (query.includes('FROM users') && query.includes('FOR UPDATE')) {
+            const userIds = values[0] as string[]
+            const rows = state.users.filter((user) => userIds.includes(user.id))
+            return { rows, rowCount: rows.length }
+          }
+          if (query.includes('FROM roles') && query.includes('FOR UPDATE')) {
+            const roleNames = values[0] as string[]
+            const rows = roleNames
+              .filter((roleName) => Object.hasOwn(state.roleAssignments, roleName))
+              .map((name) => ({ name }))
+            return { rows, rowCount: rows.length }
+          }
+          if (query.includes('DELETE FROM role_permissions')) {
+            const roleName = String(values[0])
+            state.roleAssignments[roleName] =
+              (state.roleAssignments[roleName] ?? []).filter(
+                (permission) => permission !== String(values[1]),
+              )
+            return { rows: [], rowCount: 1 }
+          }
+          if (query.includes('FROM role_permissions') && query.includes('UNION')) {
+            const rolePermissions = state.roleAssignments[String(values[0])] ?? []
+            const directPermissions = state.directAssignments
+              .filter((assignment) =>
+                assignment.userId === values[1] && !assignment.revoked,
+              )
+              .map((assignment) => assignment.permissionId)
+            const rows = [...new Set([...rolePermissions, ...directPermissions])]
+              .map((permission_id) => ({ permission_id }))
+            return { rows, rowCount: rows.length }
+          }
+          if (
+            query.includes('FROM role_permissions') &&
+            query.includes('permission_id = $2')
+          ) {
+            const rolePermissions = state.roleAssignments[String(values[0])] ?? []
+            const rows = rolePermissions.includes(String(values[1]))
+              ? [{ permission_id: String(values[1]) }]
+              : []
+            return { rows, rowCount: rows.length }
+          }
+          if (query.includes('FROM role_permissions')) {
+            const rolePermissions = state.roleAssignments[String(values[0])] ?? []
+            const rows = rolePermissions.map((permission_id) => ({ permission_id }))
+            return { rows, rowCount: rows.length }
+          }
+          if (
+            query.includes('FROM user_permission_assignments') &&
+            query.includes('FOR UPDATE')
+          ) {
+            const rows = state.directAssignments
+              .filter((assignment) =>
+                assignment.userId === values[0] &&
+                assignment.permissionId === values[1] &&
+                !assignment.revoked,
+              )
+              .map((assignment) => ({ id: assignment.id }))
+            return { rows, rowCount: rows.length }
+          }
+          if (query.includes('SELECT COUNT(*)::text AS count')) {
+            const roleName = String(values[0])
+            const count = state.users.filter(
+              (user) => user.role === roleName && user.status === 'active',
+            ).length
+            return { rows: [{ count: String(count) }], rowCount: 1 }
+          }
+          if (
+            query.includes('UPDATE user_permission_assignments') &&
+            query.includes('RETURNING id')
+          ) {
+            const revoked = state.directAssignments
+              .filter((assignment) =>
+                assignment.userId === values[0] &&
+                assignment.permissionId === values[1] &&
+                !assignment.revoked,
+              )
+            revoked.forEach((assignment) => {
+              assignment.revoked = true
+            })
+            return {
+              rows: revoked.map(({ id }) => ({ id })),
+              rowCount: revoked.length,
+            }
+          }
+          if (
+            query.includes('UPDATE access_review_items') &&
+            query.includes("SET remediation_status = 'completed'")
+          ) {
+            const item = state.items.find(
+              (candidate) =>
+                candidate.id === values[0] && candidate.campaignId === values[1],
+            )
+            if (!item || item.fields.remediation_status !== 'required') {
+              return { rows: [], rowCount: 0 }
+            }
+            item.fields.remediation_status = 'completed'
+            item.fields.remediation_completed_at = now
+            return {
+              rows: [{ id: item.id, ...item.fields }],
+              rowCount: 1,
             }
           }
           if (query.includes('UPDATE access_review_items')) {
@@ -222,6 +369,9 @@ function blankState(overrides: Partial<FakeState> = {}): FakeState {
     campaign: { id: 'campaign-1', status: 'in_progress' },
     items: [],
     snapshots: [],
+    users: [],
+    roleAssignments: {},
+    directAssignments: [],
     auditEvents: [],
     lastSnapshotQuery: '',
     auditWriteFails: false,
@@ -242,6 +392,7 @@ function snapshot(userId: string, permissionId: string) {
     permission_description: 'Snapshot description',
     permission_resource: 'users',
     permission_action: 'read',
+    permission_source: 'role',
   }
 }
 
@@ -260,8 +411,20 @@ function reviewItem(id: string, campaignId = 'campaign-1'): FakeItem {
       permission_description: 'Snapshot description',
       permission_resource: 'users',
       permission_action: 'read',
+      permission_source: 'role',
     },
   }
+}
+
+function recommendedItem(id: string): FakeItem {
+  const item = reviewItem(id)
+  item.decision = 'revoke_recommended'
+  Object.assign(item.fields, {
+    decision: 'revoke_recommended',
+    remediation_status: 'required',
+    remediation_completed_at: null,
+  })
+  return item
 }
 
 const actor = { id: 'reviewer-1', name: 'Authorized Reviewer' }
@@ -285,9 +448,10 @@ test('snapshots only active users, expands role permissions, and prevents duplic
 
   assert.equal(campaign.totalItems, 3)
   assert.equal(campaign.status, 'in_progress')
-  assert.match(state.lastSnapshotQuery, /SELECT DISTINCT/)
+  assert.match(state.lastSnapshotQuery, /WITH effective_sources AS/)
   assert.match(state.lastSnapshotQuery, /WHERE u\.status = 'active'/)
   assert.match(state.lastSnapshotQuery, /INNER JOIN role_permissions/)
+  assert.match(state.lastSnapshotQuery, /INNER JOIN user_permission_assignments/)
   assert.deepEqual(
     state.items.map((item) => item.fields.permission_id),
     ['users.read', 'roles.read', 'users.read'],
@@ -348,6 +512,125 @@ test('records retain and revocation decisions with reviewer and audit attributio
       ['access_review.revocation_recommended', actor.id],
     ],
   )
+})
+
+test('revokes a direct permission assignment and completes remediation transactionally', async () => {
+  const state = blankState({
+    items: [recommendedItem('item-1')],
+    users: [
+      { id: actor.id, role: 'Reviewer', status: 'active' },
+      { id: 'user-1', role: 'Analyst', status: 'active' },
+    ],
+    roleAssignments: {
+      Reviewer: ['access-reviews.approve'],
+      Analyst: [],
+    },
+    directAssignments: [{
+      id: 'assignment-1',
+      userId: 'user-1',
+      permissionId: 'users.read',
+      revoked: false,
+    }],
+  })
+
+  const result = await remediateAccessReviewDecision(makePool(state), {
+    campaignId: 'campaign-1',
+    itemId: 'item-1',
+    actor,
+    confirmRoleRemoval: false,
+  })
+
+  assert.equal(result.kind, 'completed')
+  assert.equal(state.directAssignments[0].revoked, true)
+  assert.equal(state.items[0].fields.remediation_status, 'completed')
+  assert.deepEqual(
+    state.auditEvents.map(({ type, targetId }) => [type, targetId]),
+    [
+      ['permission.assignment_revoked', 'assignment-1'],
+      ['access_review.remediation_completed', 'item-1'],
+    ],
+  )
+})
+
+test('requires role-wide confirmation and roles.update before removing a role permission', async () => {
+  const state = blankState({
+    items: [recommendedItem('item-1')],
+    users: [
+      { id: actor.id, role: 'Reviewer', status: 'active' },
+      { id: 'user-1', role: 'Analyst', status: 'active' },
+      { id: 'user-2', role: 'Analyst', status: 'active' },
+    ],
+    roleAssignments: {
+      Reviewer: ['access-reviews.approve'],
+      Analyst: ['users.read'],
+    },
+  })
+
+  const denied = await remediateAccessReviewDecision(makePool(state), {
+    campaignId: 'campaign-1',
+    itemId: 'item-1',
+    actor,
+    confirmRoleRemoval: true,
+  })
+  assert.deepEqual(denied, { kind: 'forbidden' })
+  assert.deepEqual(state.roleAssignments.Analyst, ['users.read'])
+
+  state.roleAssignments.Reviewer.push('roles.update')
+  const confirmation = await remediateAccessReviewDecision(makePool(state), {
+    campaignId: 'campaign-1',
+    itemId: 'item-1',
+    actor,
+    confirmRoleRemoval: false,
+  })
+  assert.deepEqual(confirmation, {
+    kind: 'confirmation_required',
+    affectedUserCount: 2,
+  })
+  assert.deepEqual(state.roleAssignments.Analyst, ['users.read'])
+
+  const completed = await remediateAccessReviewDecision(makePool(state), {
+    campaignId: 'campaign-1',
+    itemId: 'item-1',
+    actor,
+    confirmRoleRemoval: true,
+  })
+  assert.equal(completed.kind, 'completed')
+  assert.deepEqual(state.roleAssignments.Analyst, [])
+  assert.equal(state.items[0].fields.remediation_status, 'completed')
+})
+
+test('rolls back a direct assignment revocation when its audit write fails', async () => {
+  const state = blankState({
+    items: [recommendedItem('item-1')],
+    users: [
+      { id: actor.id, role: 'Reviewer', status: 'active' },
+      { id: 'user-1', role: 'Analyst', status: 'active' },
+    ],
+    roleAssignments: {
+      Reviewer: ['access-reviews.approve'],
+      Analyst: [],
+    },
+    directAssignments: [{
+      id: 'assignment-1',
+      userId: 'user-1',
+      permissionId: 'users.read',
+      revoked: false,
+    }],
+    auditWriteFails: true,
+  })
+
+  await assert.rejects(
+    remediateAccessReviewDecision(makePool(state), {
+      campaignId: 'campaign-1',
+      itemId: 'item-1',
+      actor,
+      confirmRoleRemoval: false,
+    }),
+    /Audit log write failed/,
+  )
+  assert.equal(state.directAssignments[0].revoked, false)
+  assert.equal(state.items[0].fields.remediation_status, 'required')
+  assert.deepEqual(state.auditEvents, [])
 })
 
 test('rejects an empty revocation reason without opening a transaction', async () => {

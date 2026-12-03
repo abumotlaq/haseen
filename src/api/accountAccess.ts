@@ -1,13 +1,5 @@
 import { apiFetch, getApiErrorMessage } from './http'
 
-export type AccountAccessPurpose = 'activation' | 'password_reset'
-
-export interface AccountAccessLink {
-  purpose: AccountAccessPurpose
-  link: string
-  expiresAt: string
-}
-
 export class AccountAccessRequestError extends Error {
   readonly status: number
 
@@ -54,6 +46,12 @@ async function getAccountAccessError(
       response.status,
     )
   }
+  if (code === 'ACCOUNT_ACCESS_DELIVERY_UNAVAILABLE') {
+    return new AccountAccessRequestError(
+      'تعذر إرسال رابط الدخول بشكل آمن حالياً. لم يتم إنشاء رابط.',
+      response.status,
+    )
+  }
   return new AccountAccessRequestError(
     await getApiErrorMessage(
       response,
@@ -65,33 +63,13 @@ async function getAccountAccessError(
 
 export async function generateAccountAccessLink(
   userId: string,
-): Promise<AccountAccessLink> {
+): Promise<void> {
   const response = await apiFetch(
     `/api/users/${encodeURIComponent(userId)}/account-access-link`,
     { method: 'POST' },
   )
   if (!response.ok) {
     throw await getAccountAccessError(response)
-  }
-  const result: unknown = await response.json()
-  if (
-    typeof result !== 'object' ||
-    result === null ||
-    !('purpose' in result) ||
-    (result.purpose !== 'activation' &&
-      result.purpose !== 'password_reset') ||
-    !('link' in result) ||
-    typeof result.link !== 'string' ||
-    !('expiresAt' in result) ||
-    typeof result.expiresAt !== 'string' ||
-    Number.isNaN(Date.parse(result.expiresAt))
-  ) {
-    throw new Error('تعذر قراءة رابط الدخول.')
-  }
-  return {
-    purpose: result.purpose,
-    link: result.link,
-    expiresAt: result.expiresAt,
   }
 }
 

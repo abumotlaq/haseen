@@ -8,7 +8,13 @@ import session from 'express-session'
 import { createApp } from './index.js'
 
 interface MockState {
-  permissions: string[]
+  users: Record<string, {
+    id: string
+    name: string
+    email: string
+    role: string
+    status: 'active' | 'inactive'
+  }>
   createdRequestValues: unknown[] | null
   reviewedRequestValues: unknown[] | null
   cancelledRequestValues: unknown[] | null
@@ -18,7 +24,9 @@ interface MockState {
     eventType: string
     actorId: string | null
     actorName: string
-    targetRequestId: string
+    targetRequestId: string | null
+    targetType: string | null
+    targetId: string | null
     occurredAt: Date
   }>
   auditWriteFails: boolean
@@ -26,20 +34,41 @@ interface MockState {
   requestOwnerId: string
   expireOnNextRun: boolean
   auditLogReadCalled: boolean
+  readyCheckFails: boolean
   passwordHash: string
   accountExists: boolean
   roleExists: boolean
+  actorRole: string
+  roleAssignments: Record<string, string[]>
   validPermissionIds: string[]
   rolePermissionTransactions: Array<{
     query: string
     values: unknown[]
   }>
+  permissionsChangeBeforeNextTransaction: {
+    role: string
+    permissionIds: string[]
+  } | null
+  committedUserWrites: Array<{
+    query: string
+    values: unknown[]
+  }>
+  committedPermissionAssignments: unknown[][]
   accessReviewSnapshotRows: Array<Record<string, unknown>>
 }
 
 function createMockPool(state: MockState): Pool {
   const pool = {
     async query(sql: string, values: unknown[] = []) {
+      if (sql.trim() === 'SELECT 1') {
+        if (state.readyCheckFails) throw new Error('Database unavailable.')
+        return { rows: [{ '?column?': 1 }], rowCount: 1 }
+      }
+
+      if (sql.includes('SELECT EXISTS') && sql.includes('FROM auth_accounts')) {
+        return { rows: [{ exists: state.accountExists }], rowCount: 1 }
+      }
+
       if (sql.includes('FROM auth_accounts')) {
         return {
           rows: state.accountExists
@@ -56,24 +85,20 @@ function createMockPool(state: MockState): Pool {
       }
 
       if (sql.includes('FROM users') && sql.includes("status = 'active'")) {
+        const user = state.users[String(values[0])]
         return {
-          rows: [
-            {
-              id: 'user-authenticated',
-              name: 'Amina Rahman',
-              email: 'amina@example.com',
-              role: 'Administrator',
-              status: 'active',
-            },
-          ],
-          rowCount: 1,
+          rows: user?.status === 'active' ? [user] : [],
+          rowCount: user?.status === 'active' ? 1 : 0,
         }
       }
 
       if (sql.includes('FROM role_permissions')) {
+        const roleName = String(values[0])
         return {
-          rows: state.permissions.map((permission_id) => ({ permission_id })),
-          rowCount: state.permissions.length,
+          rows: (state.roleAssignments[roleName] ?? []).map(
+            (permission_id) => ({ permission_id }),
+          ),
+          rowCount: (state.roleAssignments[roleName] ?? []).length,
         }
       }
 
@@ -128,6 +153,8 @@ function createMockPool(state: MockState): Pool {
           actorId: null,
           actorName: 'System',
           targetRequestId: 'request-expired',
+          targetType: null,
+          targetId: null,
           occurredAt: new Date('2026-10-01T15:00:00.000Z'),
         })
         return { rows: [{ target_request_id: 'request-expired' }], rowCount: 1 }
@@ -151,6 +178,9 @@ function createMockPool(state: MockState): Pool {
             actor_id: event.actorId,
             actor_name: event.actorName,
             target_request_id: event.targetRequestId,
+            target_type: event.targetType,
+            target_id: event.targetId,
+            reason: null,
             occurred_at: event.occurredAt,
           }))
         return { rows, rowCount: rows.length }
@@ -205,17 +235,167 @@ function createMockPool(state: MockState): Pool {
     },
     async connect() {
       const pendingAuditEvents: MockState['auditEvents'] = []
+      let pendingRoleAssignments: Record<string, string[]> | null = null
+      let pendingUsers: MockState['users'] | null = null
+      let pendingUserWrites: MockState['committedUserWrites'] = []
+      let pendingPermissionAssignments: unknown[][] = []
       return {
         async query(sql: string, values: unknown[] = []) {
           state.rolePermissionTransactions.push({ query: sql, values })
 
+          if (sql.trim() === 'BEGIN') {
+            if (state.permissionsChangeBeforeNextTransaction) {
+              const { role, permissionIds } =
+                state.permissionsChangeBeforeNextTransaction
+              state.roleAssignments[role] = permissionIds
+              state.permissionsChangeBeforeNextTransaction = null
+            }
+            pendingRoleAssignments = Object.fromEntries(
+              Object.entries(state.roleAssignments).map(([role, ids]) => [
+                role,
+                [...ids],
+              ]),
+            )
+            pendingUsers = Object.fromEntries(
+              Object.entries(state.users).map(([id, user]) => [
+                id,
+                { ...user },
+              ]),
+            )
+            pendingUserWrites = []
+            pendingPermissionAssignments = []
+            return { rows: [], rowCount: 0 }
+          }
           if (sql.trim() === 'COMMIT') {
             state.auditEvents.push(...pendingAuditEvents)
+            if (pendingRoleAssignments) {
+              state.roleAssignments = pendingRoleAssignments
+            }
+            if (pendingUsers) {
+              state.users = pendingUsers
+            }
+            state.committedUserWrites.push(...pendingUserWrites)
+            state.committedPermissionAssignments.push(...pendingPermissionAssignments)
             return { rows: [], rowCount: 0 }
           }
           if (sql.trim() === 'ROLLBACK') {
             pendingAuditEvents.length = 0
+            pendingRoleAssignments = null
+            pendingUsers = null
+            pendingUserWrites = []
+            pendingPermissionAssignments = []
             return { rows: [], rowCount: 0 }
+          }
+          if (
+            sql.includes('FROM users') &&
+            sql.includes('FOR UPDATE') &&
+            pendingUsers
+          ) {
+            const userIds = Array.isArray(values[0])
+              ? values[0] as string[]
+              : [String(values[0])]
+            const rows = userIds
+              .map((id) => pendingUsers![id])
+              .filter((user) => user !== undefined)
+              .map(({ id, role, status }) => ({ id, role, status }))
+            return {
+              rows,
+              rowCount: rows.length,
+            }
+          }
+          if (sql.includes('FROM roles') && sql.includes('FOR UPDATE')) {
+            const roleNames = values[0] as string[]
+            return {
+              rows: roleNames
+                .filter((name) => name === 'Administrator' || state.roleExists)
+                .map((name) => ({ name })),
+              rowCount: roleNames.length,
+            }
+          }
+          if (
+            sql.includes('DELETE FROM role_permissions') &&
+            pendingRoleAssignments
+          ) {
+            pendingRoleAssignments[String(values[0])] = []
+            return { rows: [], rowCount: 0 }
+          }
+          if (
+            sql.includes('INSERT INTO role_permissions') &&
+            pendingRoleAssignments
+          ) {
+            const roleName = String(values[0])
+            pendingRoleAssignments[roleName] ??= []
+            pendingRoleAssignments[roleName].push(String(values[1]))
+            return { rows: [], rowCount: 1 }
+          }
+          if (sql.includes('INSERT INTO users') && pendingUsers) {
+            const user = {
+              id: String(values[0]),
+              name: String(values[1]),
+              email: String(values[2]),
+              role: String(values[3]),
+              status: String(values[4]) as 'active' | 'inactive',
+            }
+            pendingUsers[user.id] = user
+            pendingUserWrites.push({ query: sql, values })
+            return { rows: [user], rowCount: 1 }
+          }
+          if (
+            sql.includes('UPDATE users') &&
+            pendingUsers &&
+            values.length === 5
+          ) {
+            const userId = String(values[4])
+            const existing = pendingUsers[userId]
+            if (!existing) return { rows: [], rowCount: 0 }
+            const user = {
+              ...existing,
+              name: String(values[0]),
+              email: String(values[1]),
+              role: String(values[2]),
+              status: String(values[3]) as 'active' | 'inactive',
+            }
+            pendingUsers[userId] = user
+            pendingUserWrites.push({ query: sql, values })
+            return { rows: [user], rowCount: 1 }
+          }
+          if (
+            sql.includes('FROM role_permissions') &&
+            pendingRoleAssignments
+          ) {
+            const roleName = String(values[0])
+            const rows = pendingRoleAssignments[roleName] ?? []
+            return {
+              rows: rows.map((permission_id) => ({ permission_id })),
+              rowCount: rows.length,
+            }
+          }
+          if (
+            sql.includes('FROM access_requests') &&
+            sql.includes('FOR UPDATE')
+          ) {
+            return state.reviewRequestStatus === 'missing'
+              ? { rows: [], rowCount: 0 }
+              : {
+                  rows: [{
+                    id: values[0],
+                    requester_id: state.requestOwnerId,
+                    entitlement_id: 'application-admin',
+                    reason: 'Required for a short deployment window.',
+                    requested_at: new Date('2026-10-01T10:00:00.000Z'),
+                    requested_duration_hours: 4,
+                    status: state.reviewRequestStatus,
+                    reviewed_by: null,
+                    reviewed_at: null,
+                    expires_at: null,
+                    cancelled_at: null,
+                  }],
+                  rowCount: 1,
+                }
+          }
+          if (sql.includes('INSERT INTO user_permission_assignments')) {
+            pendingPermissionAssignments.push([...values])
+            return { rows: [], rowCount: 1 }
           }
           if (sql.includes('INSERT INTO access_review_campaigns')) {
             return {
@@ -337,7 +517,9 @@ function createMockPool(state: MockState): Pool {
               eventType: String(values[1]),
               actorId: values[2] as string | null,
               actorName: String(values[3]),
-              targetRequestId: String(values[4]),
+              targetRequestId: values[4] as string | null,
+              targetType: values[5] as string | null,
+              targetId: values[6] as string | null,
               occurredAt: new Date('2026-10-01T11:00:00.000Z'),
             })
             return { rows: [], rowCount: 1 }
@@ -369,7 +551,22 @@ async function startTestServer(
 ): Promise<TestServer> {
   const passwordHash = await bcrypt.hash('correct horse battery', 4)
   const state: MockState = {
-    permissions,
+    users: {
+      'user-authenticated': {
+        id: 'user-authenticated',
+        name: 'Amina Rahman',
+        email: 'amina@example.com',
+        role: 'Administrator',
+        status: 'active',
+      },
+      'user-target': {
+        id: 'user-target',
+        name: 'Kareem Ali',
+        email: 'kareem@example.com',
+        role: 'Developer',
+        status: 'active',
+      },
+    },
     createdRequestValues: null,
     reviewedRequestValues: null,
     cancelledRequestValues: null,
@@ -377,20 +574,34 @@ async function startTestServer(
     auditEvents: [],
     auditWriteFails: false,
     reviewRequestStatus: 'pending',
-    requestOwnerId: 'requester-1',
+    requestOwnerId: 'user-target',
     expireOnNextRun: false,
     auditLogReadCalled: false,
+    readyCheckFails: false,
     passwordHash,
     accountExists: true,
     roleExists: true,
+    actorRole: 'Administrator',
+    roleAssignments: {
+      Administrator: [...permissions],
+      Manager: [],
+      Developer: [],
+      Analyst: [],
+      Viewer: [],
+    },
     validPermissionIds: [
       'users.read',
+      'users.delete',
       'roles.read',
       'roles.update',
       'access-requests.read',
       'access-requests.approve',
+      'external-entitlements.application-admin',
     ],
     rolePermissionTransactions: [],
+    permissionsChangeBeforeNextTransaction: null,
+    committedUserWrites: [],
+    committedPermissionAssignments: [],
     accessReviewSnapshotRows: [],
   }
   const app = createApp(createMockPool(state) as Pool, {
@@ -466,7 +677,267 @@ test('rejects unauthenticated API access and restores authenticated sessions', a
   assert.equal(restored.user.id, 'user-authenticated')
 })
 
-test('requires the existing users.update permission to generate account links', async (context) => {
+test('prevents an actor from creating a user with a role beyond their permissions', async (context) => {
+  const server = await startTestServer(['users.create'])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = ['users.create']
+  server.state.roleAssignments.Administrator = ['users.delete']
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(`${server.baseUrl}/api/users`, {
+    method: 'POST',
+    headers: {
+      cookie: sessionData.cookie,
+      'content-type': 'application/json',
+      'x-csrf-token': sessionData.csrfToken,
+    },
+    body: JSON.stringify({
+      name: 'New Administrator',
+      email: 'new.admin@example.com',
+      role: 'Administrator',
+      status: 'active',
+    }),
+  })
+
+  assert.equal(response.status, 403)
+  assert.deepEqual(server.state.users['user-authenticated'].role, 'Manager')
+  assert.equal(
+    Object.values(server.state.users).some(
+      (user) => user.email === 'new.admin@example.com',
+    ),
+    false,
+  )
+  assert.deepEqual(server.state.committedUserWrites, [])
+})
+
+test('prevents an actor from promoting another user beyond their permissions', async (context) => {
+  const server = await startTestServer(['users.update'])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = ['users.update']
+  server.state.roleAssignments.Administrator = ['users.delete']
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(`${server.baseUrl}/api/users/user-target`, {
+    method: 'PUT',
+    headers: {
+      cookie: sessionData.cookie,
+      'content-type': 'application/json',
+      'x-csrf-token': sessionData.csrfToken,
+    },
+    body: JSON.stringify({
+      name: 'Kareem Ali',
+      email: 'kareem@example.com',
+      role: 'Administrator',
+      status: 'active',
+    }),
+  })
+
+  assert.equal(response.status, 403)
+  assert.equal(server.state.users['user-target'].role, 'Developer')
+  assert.deepEqual(server.state.committedUserWrites, [])
+})
+
+test('prevents reactivating an inactive privileged account without its role permissions', async (context) => {
+  const server = await startTestServer(['users.update'])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = ['users.update']
+  server.state.roleAssignments.Administrator = ['users.delete']
+  server.state.users['user-target'].role = 'Administrator'
+  server.state.users['user-target'].status = 'inactive'
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(`${server.baseUrl}/api/users/user-target`, {
+    method: 'PUT',
+    headers: {
+      cookie: sessionData.cookie,
+      'content-type': 'application/json',
+      'x-csrf-token': sessionData.csrfToken,
+    },
+    body: JSON.stringify({
+      name: 'Kareem Ali',
+      email: 'kareem@example.com',
+      role: 'Administrator',
+      status: 'active',
+    }),
+  })
+
+  assert.equal(response.status, 403)
+  assert.equal(server.state.users['user-target'].role, 'Administrator')
+  assert.equal(server.state.users['user-target'].status, 'inactive')
+  assert.deepEqual(server.state.committedUserWrites, [])
+})
+
+test('prevents self-role promotion but allows a role within the actor permission boundary', async (context) => {
+  const server = await startTestServer([
+    'users.create',
+    'users.update',
+    'users.read',
+  ])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = [
+    'users.create',
+    'users.update',
+    'users.read',
+  ]
+  server.state.roleAssignments.Viewer = ['users.read']
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const selfPromotion = await fetch(
+    `${server.baseUrl}/api/users/user-authenticated`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': sessionData.csrfToken,
+      },
+      body: JSON.stringify({
+        name: 'Amina Rahman',
+        email: 'amina@example.com',
+        role: 'Administrator',
+        status: 'active',
+      }),
+    },
+  )
+  assert.equal(selfPromotion.status, 403)
+  assert.equal(server.state.users['user-authenticated'].role, 'Manager')
+  assert.deepEqual(server.state.committedUserWrites, [])
+
+  const selfProfileUpdate = await fetch(
+    `${server.baseUrl}/api/users/user-authenticated`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': sessionData.csrfToken,
+      },
+      body: JSON.stringify({
+        name: 'Amina Rahman',
+        email: 'amina.updated@example.com',
+        role: 'Manager',
+        status: 'active',
+      }),
+    },
+  )
+  assert.equal(selfProfileUpdate.status, 200)
+  assert.equal(server.state.users['user-authenticated'].role, 'Manager')
+  assert.equal(server.state.committedUserWrites.length, 1)
+
+  const createdUser = await fetch(`${server.baseUrl}/api/users`, {
+    method: 'POST',
+    headers: {
+      cookie: sessionData.cookie,
+      'content-type': 'application/json',
+      'x-csrf-token': sessionData.csrfToken,
+    },
+    body: JSON.stringify({
+      name: 'Viewer Account',
+      email: 'viewer@example.com',
+      role: 'Viewer',
+      status: 'active',
+    }),
+  })
+  assert.equal(createdUser.status, 201)
+
+  const updatedUser = await fetch(`${server.baseUrl}/api/users/user-target`, {
+    method: 'PUT',
+    headers: {
+      cookie: sessionData.cookie,
+      'content-type': 'application/json',
+      'x-csrf-token': sessionData.csrfToken,
+    },
+    body: JSON.stringify({
+      name: 'Kareem Ali',
+      email: 'kareem@example.com',
+      role: 'Viewer',
+      status: 'active',
+    }),
+  })
+  assert.equal(updatedUser.status, 200)
+  assert.equal(server.state.users['user-target'].role, 'Viewer')
+  assert.equal(server.state.committedUserWrites.length, 3)
+})
+
+test('keeps SYSTEM_ADMIN assignment and edits on the out-of-band path', async (context) => {
+  const server = await startTestServer([
+    'users.read',
+    'users.create',
+    'users.update',
+    'users.delete',
+    'roles.update',
+  ])
+  server.state.users['user-target'].role = 'SYSTEM_ADMIN'
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+  const headers = {
+    cookie: sessionData.cookie,
+    'content-type': 'application/json',
+    'x-csrf-token': sessionData.csrfToken,
+  }
+
+  const create = await fetch(`${server.baseUrl}/api/users`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      name: 'Unexpected administrator',
+      email: 'unexpected@example.com',
+      role: 'SYSTEM_ADMIN',
+      status: 'active',
+    }),
+  })
+  assert.equal(create.status, 400)
+
+  const update = await fetch(`${server.baseUrl}/api/users/user-target`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({
+      name: 'Kareem Ali',
+      email: 'kareem@example.com',
+      role: 'Manager',
+      status: 'active',
+    }),
+  })
+  assert.equal(update.status, 403)
+
+  const remove = await fetch(`${server.baseUrl}/api/users/user-target`, {
+    method: 'DELETE',
+    headers: {
+      cookie: sessionData.cookie,
+      'x-csrf-token': sessionData.csrfToken,
+    },
+  })
+  assert.equal(remove.status, 403)
+
+  const permissionEdit = await fetch(
+    `${server.baseUrl}/api/roles/SYSTEM_ADMIN/permissions`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ permissionIds: [] }),
+    },
+  )
+  assert.equal(permissionEdit.status, 400)
+  assert.equal(server.state.users['user-target'].role, 'SYSTEM_ADMIN')
+  assert.deepEqual(server.state.committedUserWrites, [])
+  assert.equal(
+    server.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('DELETE FROM role_permissions') ||
+      query.includes('INSERT INTO role_permissions'),
+    ),
+    false,
+  )
+})
+
+test('requires authentication and users.update to request account access', async (context) => {
   const server = await startTestServer()
   context.after(() => server.server.close())
   const sessionData = await establishSession(server.baseUrl)
@@ -488,6 +959,132 @@ test('requires the existing users.update permission to generate account links', 
     },
   )
   assert.equal(forbidden.status, 403)
+})
+
+test('rejects account access requests that exceed the actor permission boundary', async (context) => {
+  const server = await startTestServer(['users.update'])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = ['users.update']
+  server.state.users['user-target'].role = 'Administrator'
+  server.state.roleAssignments.Administrator = ['users.delete']
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/users/user-target/account-access-link`,
+    {
+      method: 'POST',
+      headers: {
+        cookie: sessionData.cookie,
+        'x-csrf-token': sessionData.csrfToken,
+      },
+    },
+  )
+
+  assert.equal(response.status, 403)
+  assert.deepEqual(await response.json(), { message: 'Permission denied.' })
+  assert.equal(
+    server.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('INSERT INTO account_access_tokens'),
+    ),
+    false,
+  )
+  assert.equal(
+    server.state.auditEvents[0]?.eventType,
+    'account_access.authorization_denied',
+  )
+})
+
+test('fails closed without creating or disclosing a token when delivery is unavailable', async (context) => {
+  const server = await startTestServer(['users.update', 'users.delete'])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = ['users.update', 'users.delete']
+  server.state.users['user-target'].role = 'Administrator'
+  server.state.roleAssignments.Administrator = ['users.delete']
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/users/user-target/account-access-link`,
+    {
+      method: 'POST',
+      headers: {
+        cookie: sessionData.cookie,
+        'x-csrf-token': sessionData.csrfToken,
+      },
+    },
+  )
+  const body: unknown = await response.json()
+
+  assert.equal(response.status, 503)
+  assert.deepEqual(body, {
+    code: 'ACCOUNT_ACCESS_DELIVERY_UNAVAILABLE',
+    message: 'Secure account access delivery is unavailable.',
+  })
+  assert.equal(JSON.stringify(body).includes('token'), false)
+  assert.equal(JSON.stringify(body).includes('link'), false)
+  assert.equal(
+    server.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('INSERT INTO account_access_tokens'),
+    ),
+    false,
+  )
+  assert.equal(
+    server.state.auditEvents[0]?.eventType,
+    'account_access.delivery_unavailable',
+  )
+
+  const queries = server.state.rolePermissionTransactions.map(({ query }) =>
+    query.trim(),
+  )
+  const usersLock = queries.findIndex((query) =>
+    query.includes('FROM users') && query.includes('FOR UPDATE'),
+  )
+  const rolesLock = queries.findIndex((query) =>
+    query.includes('FROM roles') && query.includes('FOR UPDATE'),
+  )
+  const permissionReads = queries
+    .map((query, index) => ({ query, index }))
+    .filter(({ query }) => query.includes('FROM role_permissions'))
+  assert.ok(usersLock >= 0)
+  assert.ok(rolesLock > usersLock)
+  assert.equal(permissionReads.length, 2)
+  assert.ok(permissionReads.every(({ index }) => index > rolesLock))
+})
+
+test('reloads actor permissions inside the transaction before account access authorization', async (context) => {
+  const server = await startTestServer(['users.update'])
+  server.state.actorRole = 'Manager'
+  server.state.users['user-authenticated'].role = 'Manager'
+  server.state.roleAssignments.Manager = ['users.update']
+  server.state.roleAssignments.Developer = []
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+  server.state.permissionsChangeBeforeNextTransaction = {
+    role: 'Manager',
+    permissionIds: [],
+  }
+
+  const response = await fetch(
+    `${server.baseUrl}/api/users/user-target/account-access-link`,
+    {
+      method: 'POST',
+      headers: {
+        cookie: sessionData.cookie,
+        'x-csrf-token': sessionData.csrfToken,
+      },
+    },
+  )
+
+  assert.equal(response.status, 403)
+  assert.equal(
+    server.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('INSERT INTO account_access_tokens'),
+    ),
+    false,
+  )
 })
 
 test('enforces access review permissions and derives campaign attribution from the session', async (context) => {
@@ -620,8 +1217,14 @@ test('rejects unknown entitlement IDs before writing an access request', async (
   assert.equal(server.state.createdRequestValues, null)
 })
 
-test('uses the authenticated reviewer and enforces role permissions', async (context) => {
-  const server = await startTestServer()
+test('uses the authenticated reviewer and requires the entitlement permission to approve', async (context) => {
+  const server = await startTestServer([
+    'users.read',
+    'access-requests.read',
+    'access-requests.approve',
+    'audit-logs.read',
+    'external-entitlements.application-admin',
+  ])
   context.after(() => server.server.close())
   const sessionData = await establishSession(server.baseUrl)
 
@@ -644,6 +1247,35 @@ test('uses the authenticated reviewer and enforces role permissions', async (con
   }
   assert.equal(data.request.reviewedBy, 'user-authenticated')
   assert.equal(server.state.reviewedRequestValues?.[1], 'user-authenticated')
+  assert.equal(server.state.committedPermissionAssignments.length, 1)
+  assert.equal(
+    server.state.committedPermissionAssignments[0][2],
+    'external-entitlements.application-admin',
+  )
+
+  const deniedServer = await startTestServer()
+  context.after(() => deniedServer.server.close())
+  const deniedSession = await establishSession(deniedServer.baseUrl)
+  const unauthorizedApproval = await fetch(
+    `${deniedServer.baseUrl}/api/access-requests/request-1/review`,
+    {
+      method: 'PATCH',
+      headers: {
+        cookie: deniedSession.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': deniedSession.csrfToken,
+      },
+      body: JSON.stringify({ decision: 'approve' }),
+    },
+  )
+  assert.equal(unauthorizedApproval.status, 403)
+  assert.deepEqual(deniedServer.state.committedPermissionAssignments, [])
+  assert.equal(
+    deniedServer.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('UPDATE access_requests'),
+    ),
+    false,
+  )
 
   const viewer = await startTestServer([])
   context.after(() => viewer.server.close())
@@ -814,12 +1446,16 @@ test('limits request listing to the signed-in requester without read permission'
 })
 
 test('updates role permissions for authorized users using one validated transaction', async (context) => {
-  const server = await startTestServer(['roles.update'])
+  const server = await startTestServer([
+    'roles.update',
+    'roles.read',
+    'users.read',
+  ])
   context.after(() => server.server.close())
   const sessionData = await establishSession(server.baseUrl)
 
   const response = await fetch(
-    `${server.baseUrl}/api/roles/Administrator/permissions`,
+    `${server.baseUrl}/api/roles/Manager/permissions`,
     {
       method: 'PUT',
       headers: {
@@ -835,21 +1471,134 @@ test('updates role permissions for authorized users using one validated transact
 
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), {
-    roleName: 'Administrator',
+    roleName: 'Manager',
     permissionIds: ['roles.read', 'users.read'],
   })
-  assert.deepEqual(
-    server.state.rolePermissionTransactions.map(({ query }) =>
-      query.trim().split(/\s+/).slice(0, 3).join(' '),
+  assert.deepEqual(server.state.roleAssignments.Manager, [
+    'roles.read',
+    'users.read',
+  ])
+  assert.equal(
+    server.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('DELETE FROM role_permissions'),
     ),
-    [
-      'BEGIN',
-      'DELETE FROM role_permissions',
-      'INSERT INTO role_permissions',
-      'INSERT INTO role_permissions',
-      'COMMIT',
-    ],
+    true,
   )
+})
+
+test('does not allow a role editor to grant a permission they do not have', async (context) => {
+  const server = await startTestServer(['roles.update'])
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/roles/Administrator/permissions`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': sessionData.csrfToken,
+      },
+      body: JSON.stringify({ permissionIds: ['users.delete'] }),
+    },
+  )
+
+  assert.equal(response.status, 403)
+  assert.deepEqual(await response.json(), {
+    message: 'Cannot grant permissions you do not have.',
+  })
+  assert.deepEqual(server.state.roleAssignments.Administrator, [
+    'roles.update',
+  ])
+  assert.equal(
+    server.state.rolePermissionTransactions.some(({ query }) =>
+      query.includes('DELETE FROM role_permissions'),
+    ),
+    false,
+  )
+})
+
+test('does not allow a Manager to grant an unauthorized permission to Developer', async (context) => {
+  const server = await startTestServer(['roles.update'])
+  server.state.actorRole = 'Manager'
+  server.state.roleAssignments.Manager = ['roles.update']
+  server.state.roleAssignments.Developer = []
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/roles/Developer/permissions`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': sessionData.csrfToken,
+      },
+      body: JSON.stringify({ permissionIds: ['users.delete'] }),
+    },
+  )
+
+  assert.equal(response.status, 403)
+  assert.deepEqual(server.state.roleAssignments.Developer, [])
+  assert.deepEqual(
+    server.state.rolePermissionTransactions.filter(({ query }) =>
+      query.includes('DELETE FROM role_permissions') ||
+      query.includes('INSERT INTO role_permissions'),
+    ),
+    [],
+  )
+})
+
+test('does not allow self-elevation through the actor own role', async (context) => {
+  const server = await startTestServer(['roles.update'])
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/roles/Administrator/permissions`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': sessionData.csrfToken,
+      },
+      body: JSON.stringify({ permissionIds: ['roles.update', 'users.delete'] }),
+    },
+  )
+
+  assert.equal(response.status, 403)
+  assert.deepEqual(server.state.roleAssignments.Administrator, [
+    'roles.update',
+  ])
+})
+
+test('allows an actor to grant an allowed permission and to remove existing unauthorized permissions', async (context) => {
+  const server = await startTestServer(['roles.update', 'users.read'])
+  server.state.roleAssignments.Manager = ['users.delete', 'roles.read']
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/roles/Manager/permissions`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+        'x-csrf-token': sessionData.csrfToken,
+      },
+      body: JSON.stringify({ permissionIds: ['users.delete', 'users.read'] }),
+    },
+  )
+
+  assert.equal(response.status, 200)
+  assert.deepEqual(server.state.roleAssignments.Manager, [
+    'users.delete',
+    'users.read',
+  ])
 })
 
 test('rejects unauthenticated and unauthorized role-permission updates', async (context) => {
@@ -883,6 +1632,27 @@ test('rejects unauthenticated and unauthorized role-permission updates', async (
 
   assert.equal(forbiddenResponse.status, 403)
   assert.deepEqual(unauthorized.state.rolePermissionTransactions, [])
+})
+
+test('rejects role-permission updates without a CSRF token', async (context) => {
+  const server = await startTestServer(['roles.update', 'users.read'])
+  context.after(() => server.server.close())
+  const sessionData = await establishSession(server.baseUrl)
+
+  const response = await fetch(
+    `${server.baseUrl}/api/roles/Administrator/permissions`,
+    {
+      method: 'PUT',
+      headers: {
+        cookie: sessionData.cookie,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ permissionIds: ['roles.update', 'users.read'] }),
+    },
+  )
+
+  assert.equal(response.status, 403)
+  assert.deepEqual(server.state.rolePermissionTransactions, [])
 })
 
 test('preserves role-permission validation responses and avoids writes for invalid data', async (context) => {
@@ -954,6 +1724,15 @@ test('keeps public API liveness health and removes the unused database health ro
     'timestamp',
   ])
 
+  const ready = await fetch(`${server.baseUrl}/api/health/ready`)
+  assert.equal(ready.status, 200)
+  assert.deepEqual(await ready.json(), { status: 'ready' })
+  server.state.readyCheckFails = true
+  const unavailable = await fetch(`${server.baseUrl}/api/health/ready`)
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(await unavailable.json(), { status: 'unavailable' })
+  server.state.readyCheckFails = false
+
   const anonymousDbHealth = await fetch(`${server.baseUrl}/api/db-health`)
   assert.equal(anonymousDbHealth.status, 401)
 
@@ -1004,7 +1783,13 @@ test('records request creation with the authenticated actor and ignores a submit
 })
 
 test('records approval and rejection only after successful pending-request transitions', async (context) => {
-  const server = await startTestServer()
+  const server = await startTestServer([
+    'users.read',
+    'access-requests.read',
+    'access-requests.approve',
+    'audit-logs.read',
+    'external-entitlements.application-admin',
+  ])
   context.after(() => server.server.close())
   const sessionData = await establishSession(server.baseUrl)
 
@@ -1023,7 +1808,7 @@ test('records approval and rejection only after successful pending-request trans
     )
     assert.equal(response.status, 200)
     assert.equal(
-      server.state.auditEvents.at(-1)?.eventType,
+      server.state.auditEvents.at(decision === 'approve' ? -2 : -1)?.eventType,
       decision === 'approve' ? 'request.approved' : 'request.rejected',
     )
     server.state.reviewRequestStatus = 'reviewed'
@@ -1121,6 +1906,8 @@ test('protects the audit-log API and returns stored event details for authorized
     actorId: 'user-authenticated',
     actorName: 'Amina Rahman',
     targetRequestId: 'request-1',
+    targetType: null,
+    targetId: null,
     occurredAt: new Date('2026-10-01T11:00:00.000Z'),
   })
   authorized.state.auditEvents.push({
@@ -1129,6 +1916,8 @@ test('protects the audit-log API and returns stored event details for authorized
     actorId: 'user-authenticated',
     actorName: 'Amina Rahman',
     targetRequestId: 'request-2',
+    targetType: null,
+    targetId: null,
     occurredAt: new Date('2026-10-01T10:00:00.000Z'),
   })
   const authorizedSession = await establishSession(authorized.baseUrl)
@@ -1154,13 +1943,20 @@ test('protects the audit-log API and returns stored event details for authorized
     targetRequestId: 'request-1',
     targetType: 'access_request',
     targetId: 'request-1',
+    reason: null,
     occurredAt: '2026-10-01T11:00:00.000Z',
   })
   assert.equal(data.entries.length, 1)
 })
 
 test('returns an error and rolls back approval when its audit write fails', async (context) => {
-  const server = await startTestServer()
+  const server = await startTestServer([
+    'users.read',
+    'access-requests.read',
+    'access-requests.approve',
+    'audit-logs.read',
+    'external-entitlements.application-admin',
+  ])
   context.after(() => server.server.close())
   server.state.auditWriteFails = true
   const sessionData = await establishSession(server.baseUrl)

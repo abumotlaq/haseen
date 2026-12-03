@@ -2,7 +2,8 @@
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
-import type { User, UserRole } from '../data/users'
+import { assignableUserRoles } from '../data/users'
+import type { User } from '../data/users'
 import { updateUser } from '../api/users'
 import {
   getRoleLabel,
@@ -13,14 +14,6 @@ interface EditUserPageProps {
   users: User[]
   onUpdateUser: (updatedUser: User) => void
 }
-
-const userRoles: UserRole[] = [
-  'Administrator',
-  'Manager',
-  'Developer',
-  'Analyst',
-  'Viewer',
-]
 
 function EditUserPage({ users, onUpdateUser }: EditUserPageProps) {
   const { userId } = useParams()
@@ -62,7 +55,7 @@ function EditUserPage({ users, onUpdateUser }: EditUserPageProps) {
       return
     }
 
-    const selectedRole = userRoles.find(
+    const selectedRole = assignableUserRoles.find(
       (userRole) => userRole === role,
     )
 
@@ -130,7 +123,7 @@ function EditUserPage({ users, onUpdateUser }: EditUserPageProps) {
             defaultValue={currentUser.role}
             required
           >
-            {userRoles.map((role) => (
+            {assignableUserRoles.map((role) => (
               <option key={role} value={role}>
                 {getRoleLabel(role)}
               </option>

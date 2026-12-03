@@ -14,7 +14,7 @@ import ApiHealthStatus from "./components/ApiHealthStatus";
 import AppLayout from "./components/layout/AppLayout";
 import RequirePermission from "./components/RequirePermission";
 import type { PermissionId } from "./data/permissions";
-import type { User, UserRole } from "./data/users";
+import type { AssignableUserRole, User } from "./data/users";
 import { useApplicationData } from "./hooks/useApplicationData";
 import AccessRequestsPage from "./pages/AccessRequestsPage";
 import AccountAccessPage from "./pages/AccountAccessPage";
@@ -129,8 +129,8 @@ function AuthenticatedApp({ user }: { user: AuthenticatedUser }) {
   const [accessRequestActionError, setAccessRequestActionError] = useState<
     string | null
   >(null);
-  const [pendingRole, setPendingRole] = useState<UserRole | null>(null);
-  const pendingRoleLock = useRef<UserRole | null>(null);
+  const [pendingRole, setPendingRole] = useState<AssignableUserRole | null>(null);
+  const pendingRoleLock = useRef<AssignableUserRole | null>(null);
 
   function handleAddUser(user: User) {
     addUser(user);
@@ -151,7 +151,7 @@ function AuthenticatedApp({ user }: { user: AuthenticatedUser }) {
   }
 
   async function handleToggleRolePermission(
-    role: UserRole,
+    role: AssignableUserRole,
     permissionId: PermissionId,
   ) {
     if (pendingRoleLock.current !== null) {
@@ -455,6 +455,7 @@ function AuthenticatedApp({ user }: { user: AuthenticatedUser }) {
             <RequirePermission permissions={["access-reviews.read"]}>
               <AccessReviewCampaignPage
                 canDecide={user.permissions.includes("access-reviews.approve")}
+                canManageRoles={user.permissions.includes("roles.update")}
               />
             </RequirePermission>
           }

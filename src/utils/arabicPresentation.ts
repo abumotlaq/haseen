@@ -8,6 +8,7 @@ const roleLabels: Record<UserRole, string> = {
   Developer: 'مطور',
   Analyst: 'محلل',
   Viewer: 'مستعرض',
+  SYSTEM_ADMIN: 'مسؤول النظام المحمي',
 }
 
 const userStatusLabels: Record<UserStatus, string> = {
@@ -30,6 +31,7 @@ const resourceLabels: Record<PermissionResource, string> = {
   'access-requests': 'طلبات الوصول',
   'audit-logs': 'سجل التدقيق',
   'access-reviews': 'مراجعات الوصول',
+  'external-entitlements': 'استحقاقات الأنظمة الخارجية',
 }
 
 const actionLabels: Record<PermissionAction, string> = {

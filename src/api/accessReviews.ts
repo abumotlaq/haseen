@@ -106,6 +106,9 @@ function isItem(value: unknown): value is AccessReviewItem {
     typeof value.permissionDescription === 'string' &&
     typeof value.permissionResource === 'string' &&
     typeof value.permissionAction === 'string' &&
+    (value.permissionSource === 'role' ||
+      value.permissionSource === 'direct' ||
+      value.permissionSource === 'role_and_direct') &&
     (value.decision === null ||
       value.decision === 'retain' ||
       value.decision === 'revoke_recommended') &&
@@ -115,7 +118,9 @@ function isItem(value: unknown): value is AccessReviewItem {
     (value.decidedAt === null || isValidDate(value.decidedAt)) &&
     (value.remediationStatus === null ||
       value.remediationStatus === 'not_required' ||
-      value.remediationStatus === 'required')
+      value.remediationStatus === 'required' ||
+      value.remediationStatus === 'completed') &&
+    isNullableString(value.remediationCompletedAt)
   )
 }
 
@@ -228,4 +233,27 @@ export async function recordAccessReviewDecision(
   if (!response.ok) {
     throw await readError(response, 'تعذر حفظ قرار المراجعة.')
   }
+}
+
+export async function remediateAccessReviewItem(
+  campaignId: string,
+  itemId: string,
+  confirmRoleRemoval: boolean,
+): Promise<AccessReviewItem> {
+  const response = await apiFetch(
+    `/api/access-reviews/${encodeURIComponent(campaignId)}/items/${encodeURIComponent(itemId)}/remediate`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmRoleRemoval }),
+    },
+  )
+  if (!response.ok) {
+    throw await readError(response, 'تعذر تنفيذ معالجة الصلاحية.')
+  }
+  const data: unknown = await response.json()
+  if (!isRecord(data) || !isItem(data.item)) {
+    throw new Error('Invalid access review remediation response.')
+  }
+  return data.item
 }

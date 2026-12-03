@@ -1,12 +1,14 @@
 import bcrypt from 'bcryptjs'
-import type { NextFunction, Request, Response } from 'express'
+import type { NextFunction, Request, RequestHandler, Response } from 'express'
+import type { Pool } from 'pg'
+import { insertAuditEvent, withTransaction } from '../../auditLog.js'
 import { pool } from '../../db.js'
 import {
   completeAccountAccess,
-  generateAccountAccessLink,
   hashAccountAccessToken,
   isAccountAccessToken,
 } from '../../accountAccess.js'
+import { authorizeRoleAssignment } from '../../roleAssignmentAuthorization.js'
 
 export async function completeAccountAccessController(
   request: Request,
@@ -84,37 +86,77 @@ export async function completeAccountAccessController(
   }
 }
 
-export async function generateAccountAccessLinkController(
-  request: Request,
-  response: Response,
-): Promise<void> {
-  const userId = request.params.id
-  if (typeof userId !== 'string') {
-    response.status(400).json({ message: 'معرّف المستخدم غير صالح.' })
-    return
-  }
+export function createGenerateAccountAccessLinkController(
+  database: Pool,
+): RequestHandler {
+  return async (
+    request: Request,
+    response: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    const actor = request.authUser
+    if (!actor) {
+      response.status(401).json({ message: 'Authentication required.' })
+      return
+    }
 
-  try {
-    const result = await generateAccountAccessLink(
-      pool,
-      userId,
-      process.env.WEB_ORIGIN ?? 'http://localhost:5173',
-    )
-    if (result.kind === 'not_found') {
-      response.status(404).json({ message: 'المستخدم غير موجود.' })
+    const targetUserId = request.params.id
+    if (typeof targetUserId !== 'string') {
+      response.status(400).json({ message: 'Invalid user ID.' })
       return
     }
-    if (result.kind === 'inactive') {
-      response.status(409).json({
-        message: 'لا يمكن تفعيل دخول مستخدم غير نشط. فعّل ملف المستخدم أولاً.',
+
+    try {
+      const outcome = await withTransaction(database, async (client) => {
+        const authorization = await authorizeRoleAssignment(
+          client,
+          actor.id,
+          'users.update',
+          undefined,
+          targetUserId,
+          false,
+          true,
+        )
+
+        if (authorization.kind !== 'allowed') {
+          await insertAuditEvent(client, {
+            eventType: 'account_access.authorization_denied',
+            actorId: actor.id,
+            actorName: actor.name,
+            targetType: 'account_access',
+            targetId: targetUserId,
+          })
+          return authorization
+        }
+
+        await insertAuditEvent(client, {
+          eventType: 'account_access.delivery_unavailable',
+          actorId: actor.id,
+          actorName: actor.name,
+          targetType: 'account_access',
+          targetId: targetUserId,
+        })
+        return { kind: 'delivery_unavailable' as const }
       })
-      return
+
+      if (outcome.kind === 'actor_not_found') {
+        response.status(401).json({ message: 'Authentication required.' })
+        return
+      }
+      if (outcome.kind === 'forbidden') {
+        response.status(403).json({
+          message: 'Permission denied.',
+        })
+        return
+      }
+
+      response.status(503).json({
+        code: 'ACCOUNT_ACCESS_DELIVERY_UNAVAILABLE',
+        message: 'Secure account access delivery is unavailable.',
+      })
+    } catch (error) {
+      console.error('Failed to authorize account access link request:', error)
+      next(error)
     }
-    response.status(201).json(result.value)
-  } catch (error) {
-    console.error('Failed to generate account access link:', error)
-    response.status(500).json({
-      message: 'تعذر إنشاء الرابط. يرجى المحاولة مجدداً.',
-    })
   }
 }

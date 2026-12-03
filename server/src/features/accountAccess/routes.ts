@@ -1,9 +1,10 @@
 import { Router } from 'express'
 import rateLimit from 'express-rate-limit'
+import type { Pool } from 'pg'
 import { requirePermission } from '../../auth.js'
 import {
   completeAccountAccessController,
-  generateAccountAccessLinkController,
+  createGenerateAccountAccessLinkController,
 } from './controller.js'
 
 const accountAccessLimiter = rateLimit({
@@ -21,10 +22,13 @@ publicAccountAccessRouter.post(
   completeAccountAccessController,
 )
 
-export const protectedAccountAccessRouter = Router()
-protectedAccountAccessRouter.post(
-  '/users/:id/account-access-link',
-  accountAccessLimiter,
-  requirePermission('users.update'),
-  generateAccountAccessLinkController,
-)
+export function createProtectedAccountAccessRouter(database: Pool) {
+  const router = Router()
+  router.post(
+    '/users/:id/account-access-link',
+    accountAccessLimiter,
+    requirePermission('users.update'),
+    createGenerateAccountAccessLinkController(database),
+  )
+  return router
+}

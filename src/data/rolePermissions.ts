@@ -1,8 +1,9 @@
-import type { UserRole } from './users'
+import { assignableUserRoles } from './users'
+import type { AssignableUserRole } from './users'
 import { permissions } from './permissions'
 import type { PermissionId } from './permissions'
 
-export type RolePermissions = Record<UserRole, PermissionId[]>
+export type RolePermissions = Record<AssignableUserRole, PermissionId[]>
 
 export const rolePermissions: RolePermissions = {
   Administrator: [
@@ -60,7 +61,7 @@ export function isRolePermissions(
   }
 
   const candidate = value as Record<string, unknown>
-  const roles = Object.keys(rolePermissions)
+  const roles = assignableUserRoles
   const candidateRoles = Object.keys(candidate)
 
   if (candidateRoles.length !== roles.length) {

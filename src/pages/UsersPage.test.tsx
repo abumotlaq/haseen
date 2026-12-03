@@ -3,10 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import UsersPage from './UsersPage'
-import {
-  AccountAccessRequestError,
-  type AccountAccessLink,
-} from '../api/accountAccess'
+import { AccountAccessRequestError } from '../api/accountAccess'
 import type { User } from '../data/users'
 
 const testUsers: User[] = [
@@ -70,14 +67,9 @@ describe('UsersPage', () => {
     expect(screen.getAllByRole('button', { name: 'حذف' })[0]).toBeEnabled()
   })
 
-  it('generates and displays a one-time activation link for an active profile', async () => {
+  it('shows secure-delivery confirmation without exposing a link', async () => {
     const user = userEvent.setup()
-    const link: AccountAccessLink = {
-      purpose: 'activation',
-      link: 'http://localhost:5173/account-access?token=secret-token',
-      expiresAt: '2026-10-19T13:00:00.000Z',
-    }
-    const onGenerateAccountAccessLink = vi.fn().mockResolvedValue(link)
+    const onGenerateAccountAccessLink = vi.fn().mockResolvedValue(undefined)
 
     render(
       <MemoryRouter>
@@ -93,13 +85,11 @@ describe('UsersPage', () => {
     await user.click(screen.getByRole('button', { name: 'تفعيل الدخول' }))
 
     expect(onGenerateAccountAccessLink).toHaveBeenCalledWith('user-1')
-    expect(
-      await screen.findByRole('heading', { name: 'رابط تفعيل دخول المستخدم' }),
-    ).toBeInTheDocument()
-    expect(screen.getByLabelText('رابط آمن لمرة واحدة')).toHaveValue(link.link)
-    expect(
-      screen.getByText(/صالح للاستخدام مرة واحدة/),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'تم إرسال رابط آمن إلى البريد المعتمد للمستخدم.',
+    )
+    expect(screen.queryByLabelText('رابط آمن لمرة واحدة')).not.toBeInTheDocument()
+    expect(screen.queryByText(/token=/)).not.toBeInTheDocument()
   })
 
   it('shows the localized rate-limit response when link generation is throttled', async () => {

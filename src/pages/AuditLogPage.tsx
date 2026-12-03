@@ -25,6 +25,12 @@ const eventLabels: Record<AuditEventType, string> = {
   'access_review.campaign_created': 'إنشاء حملة مراجعة وصول',
   'access_review.access_retained': 'الإبقاء على الصلاحية',
   'access_review.revocation_recommended': 'التوصية بإلغاء الصلاحية',
+  'account_access.authorization_denied': 'رفض طلب رابط دخول الحساب',
+  'account_access.delivery_unavailable': 'تعذر إرسال رابط دخول الحساب',
+  'permission.assignment_granted': 'منح صلاحية مباشرة',
+  'permission.assignment_revoked': 'إلغاء صلاحية',
+  'access_review.remediation_completed': 'إكمال معالجة مراجعة الوصول',
+  'system_admin.bootstrap': 'تهيئة مسؤول النظام',
 }
 
 function isAuditEventType(value: string): value is AuditEventType {
@@ -139,6 +145,7 @@ function AuditLogPage() {
                   <th scope="col">الحدث</th>
                   <th scope="col">المنفذ</th>
                   <th scope="col">العنصر المستهدف</th>
+                  <th scope="col">السبب</th>
                   <th scope="col">التاريخ والوقت</th>
                 </tr>
               </thead>
@@ -158,12 +165,21 @@ function AuditLogPage() {
                           ? 'حملة مراجعة'
                           : entry.targetType === 'access_review_item'
                             ? 'بند مراجعة'
-                            : 'طلب وصول'}
+                            : entry.targetType === 'account_access'
+                              ? 'دخول حساب'
+                                : entry.targetType === 'permission_assignment'
+                                  ? 'تعيين صلاحية'
+                                  : entry.targetType === 'role_permission'
+                                    ? 'صلاحية دور'
+                                    : entry.targetType === 'system_admin'
+                                      ? 'مسؤول النظام'
+                              : 'طلب وصول'}
                       </span>{' '}
                       <bdi dir="ltr">
                         {entry.targetId ?? entry.targetRequestId ?? '—'}
                       </bdi>
                     </td>
+                    <td>{entry.reason ?? '—'}</td>
                     <td>
                       <time dateTime={entry.occurredAt} dir="auto">
                         {formatLocalDateTime(entry.occurredAt)}
