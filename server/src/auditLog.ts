@@ -16,6 +16,21 @@ export type AuditEventType =
   | 'permission.assignment_revoked'
   | 'access_review.remediation_completed'
   | 'system_admin.bootstrap'
+  | 'account_access.activation_completed'
+  | 'account_access.password_reset_completed'
+  | 'account_access.token_invalid'
+  | 'account_access.token_expired'
+  | 'account_access.token_reused'
+  | 'user.created'
+  | 'user.updated'
+  | 'user.deleted'
+  | 'user.deactivated'
+  | 'user.reactivated'
+  | 'role.permissions_updated'
+  | 'auth.login_succeeded'
+  | 'auth.login_failed'
+  | 'auth.logout'
+  | 'auth.authorization_denied'
 
 export interface AuditEvent {
   eventType: AuditEventType

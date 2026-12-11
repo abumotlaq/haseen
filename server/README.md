@@ -153,6 +153,41 @@ pnpm test
 pnpm build
 ```
 
+## Migration operations
+
+The migration runner requires an explicitly designated disposable database.
+Production execution is refused by the local CLI. Before applying a migration:
+
+1. Back up the database.
+2. Set `ALLOW_DISPOSABLE_DATABASE_MIGRATION=1`.
+3. Set `DISPOSABLE_MIGRATION_DB_NAME` to the exact connected database name.
+4. Confirm the database host is loopback and the server reports a loopback
+   address.
+5. Review the status output and exact target confirmation prompt.
+
+Commands from `server/`:
+
+```powershell
+pnpm migrate:status
+pnpm migrate:drift
+pnpm migrate:apply 007_migration_ledger_and_security_events.sql
+```
+
+The status command is read-only. The apply command uses a session-level
+PostgreSQL advisory lock, numeric migration ordering, original-file SHA-256
+checksums, and atomic migration-plus-ledger transactions. Historical migration
+files `001` through `008` must not be rewritten.
+
+An existing application schema with no verified migration ledger is a legacy
+database, not a fresh database. The runner refuses to migrate it
+automatically. Database-owner reconciliation and a documented baseline must
+come before migration execution. No automatic rollback or fabricated migration
+history is supported.
+
+`migrate:auth` is retained as a compatibility command. It now delegates to the
+same migration runner and applies only `001_authentication.sql` after the
+disposable-target and exact-confirmation safeguards.
+
 ## Production runtime
 
 Configure `NODE_ENV=production`, `PORT`, `SESSION_SECRET` (at least 32

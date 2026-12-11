@@ -4,9 +4,13 @@
   "description": "",
   "main": "dist/index.js",
   "scripts": {
-    "test": "tsx --test src/auth.test.ts src/accountAccess.test.ts src/accessReviews.test.ts src/databaseTargetSafety.test.ts src/systemAdminBootstrap.test.ts",
+    "test": "tsx --test src/auth.test.ts src/accountAccess.test.ts src/accessReviews.test.ts src/databaseTargetSafety.test.ts src/systemAdminBootstrap.test.ts src/migrationRunner.test.ts",
     "dev": "tsx watch src/server.ts",
     "migrate:auth": "tsx src/runAuthMigration.ts",
+    "migrate:status": "tsx src/runMigration.ts status",
+    "migrate:apply": "tsx src/runMigration.ts apply",
+    "migrate:drift": "tsx src/runMigration.ts status",
+    "migrate:verify": "tsx src/runMigration.ts verify",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server/src/server.js"
   },

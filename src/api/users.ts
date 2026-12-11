@@ -143,3 +143,73 @@ export async function updateUser(
 
   return user
 }
+
+export interface DirectPermissionAssignment {
+  id: string
+  permissionId: string
+  grantType: 'permanent' | 'temporary'
+  startsAt: string
+  expiresAt: string | null
+  revokedAt: string | null
+  grantedBy: string
+  sourceAccessRequestId: string | null
+}
+
+export async function getDirectPermissionAssignments(
+  userId: string,
+): Promise<DirectPermissionAssignment[]> {
+  const response = await apiFetch(
+    `/api/users/${encodeURIComponent(userId)}/permission-assignments`,
+  )
+  if (!response.ok) {
+    throw new Error(
+      await getApiErrorMessage(response, 'تعذر تحميل الصلاحيات المباشرة.'),
+    )
+  }
+  const data: unknown = await response.json()
+  if (
+    typeof data !== 'object' ||
+    data === null ||
+    !('assignments' in data) ||
+    !Array.isArray(data.assignments)
+  ) {
+    throw new Error('Invalid direct permission assignments response.')
+  }
+  return data.assignments as DirectPermissionAssignment[]
+}
+
+export async function grantDirectPermission(
+  userId: string,
+  permissionId: string,
+  grantType: 'permanent' | 'temporary',
+  expiresAt: string | null,
+): Promise<void> {
+  const response = await apiFetch(
+    `/api/users/${encodeURIComponent(userId)}/permission-assignments`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ permissionId, grantType, expiresAt }),
+    },
+  )
+  if (!response.ok) {
+    throw new Error(
+      await getApiErrorMessage(response, 'تعذر منح الصلاحية المباشرة.'),
+    )
+  }
+}
+
+export async function revokeDirectPermission(
+  userId: string,
+  assignmentId: string,
+): Promise<void> {
+  const response = await apiFetch(
+    `/api/users/${encodeURIComponent(userId)}/permission-assignments/${encodeURIComponent(assignmentId)}`,
+    { method: 'DELETE' },
+  )
+  if (!response.ok) {
+    throw new Error(
+      await getApiErrorMessage(response, 'تعذر إلغاء الصلاحية المباشرة.'),
+    )
+  }
+}

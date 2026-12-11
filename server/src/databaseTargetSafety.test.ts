@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isLoopbackPostgresAddress } from './databaseTargetSafety.js'
+import type { Pool } from 'pg'
+import {
+  assertDisposableMigrationTarget,
+  isLoopbackPostgresAddress,
+} from './databaseTargetSafety.js'
 
 test('accepts IPv4 and IPv6 PostgreSQL loopback addresses, with or without CIDR prefixes', () => {
   assert.equal(isLoopbackPostgresAddress('127.0.0.1'), true)
@@ -40,4 +44,67 @@ test('rejects LAN, public, malformed, and ambiguous PostgreSQL addresses', () =>
   assert.equal(isLoopbackPostgresAddress('2001:db8::1'), false)
   assert.equal(isLoopbackPostgresAddress(null), false)
   assert.equal(isLoopbackPostgresAddress(undefined), false)
+})
+
+test('rejects production and requires explicit disposable target opt-in', async () => {
+  const original = {
+    NODE_ENV: process.env.NODE_ENV,
+    ALLOW: process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION,
+    NAME: process.env.DISPOSABLE_MIGRATION_DB_NAME,
+  }
+  try {
+    process.env.NODE_ENV = 'production'
+    await assert.rejects(
+      () => assertDisposableMigrationTarget({} as Pool),
+      /refuses production/,
+    )
+    process.env.NODE_ENV = 'development'
+    delete process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION
+    await assert.rejects(
+      () => assertDisposableMigrationTarget({} as Pool),
+      /explicitly disposable/,
+    )
+  } finally {
+    if (original.NODE_ENV === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = original.NODE_ENV
+    if (original.ALLOW === undefined) delete process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION
+    else process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION = original.ALLOW
+    if (original.NAME === undefined) delete process.env.DISPOSABLE_MIGRATION_DB_NAME
+    else process.env.DISPOSABLE_MIGRATION_DB_NAME = original.NAME
+  }
+})
+
+test('requires exact database name and loopback server address', async () => {
+  const original = {
+    NODE_ENV: process.env.NODE_ENV,
+    ALLOW: process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION,
+    NAME: process.env.DISPOSABLE_MIGRATION_DB_NAME,
+  }
+  const pool = {
+    async query() {
+      return {
+        rows: [{
+          database_name: 'wrong_database',
+          server_address: '127.0.0.1',
+        }],
+        rowCount: 1,
+      }
+    },
+  } as unknown as Pool
+  try {
+    process.env.NODE_ENV = 'development'
+    process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION = '1'
+    process.env.DISPOSABLE_MIGRATION_DB_NAME = 'test_database'
+    await assert.rejects(
+      () => assertDisposableMigrationTarget(pool),
+      /does not match/,
+    )
+  } finally {
+    if (original.NODE_ENV === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = original.NODE_ENV
+    if (original.ALLOW === undefined) delete process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION
+    else process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION = original.ALLOW
+    if (original.NAME === undefined) delete process.env.DISPOSABLE_MIGRATION_DB_NAME
+    else process.env.DISPOSABLE_MIGRATION_DB_NAME = original.NAME
+  }
 })

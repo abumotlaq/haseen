@@ -129,6 +129,9 @@ function createDatabase(initial: {
             workingAccountHash = String(values[1])
             return { rows: [{ user_id: values[0] }], rowCount: 1 }
           }
+          if (normalized.startsWith('INSERT INTO audit_logs')) {
+            return { rows: [{ id: values[0] }], rowCount: 1 }
+          }
           throw new Error(`Unexpected account access query: ${statement}`)
         },
         release() {},

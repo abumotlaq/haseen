@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { Pool } from 'pg'
 import { withTransaction } from './auditLog.js'
+import { insertAuditEvent } from './auditLog.js'
 
 export type AccountAccessPurpose = 'activation' | 'password_reset'
 
@@ -102,9 +103,32 @@ export async function completeAccountAccess(
       [tokenHash],
     )
     const token = tokenResult.rows[0]
-    if (!token) return { kind: 'invalid' }
-    if (token.used_at) return { kind: 'invalid' }
+    if (!token) {
+      await insertAuditEvent(client, {
+        eventType: 'account_access.token_invalid',
+        actorId: null,
+        actorName: 'System',
+      })
+      return { kind: 'invalid' }
+    }
+    if (token.used_at) {
+      await insertAuditEvent(client, {
+        eventType: 'account_access.token_reused',
+        actorId: null,
+        actorName: 'System',
+        targetType: 'account_access',
+        targetId: token.user_id,
+      })
+      return { kind: 'invalid' }
+    }
     if (token.is_expired) {
+      await insertAuditEvent(client, {
+        eventType: 'account_access.token_expired',
+        actorId: null,
+        actorName: 'System',
+        targetType: 'account_access',
+        targetId: token.user_id,
+      })
       return { kind: 'expired' }
     }
 
@@ -115,7 +139,16 @@ export async function completeAccountAccess(
        FOR UPDATE`,
       [token.user_id],
     )
-    if (!userResult.rows[0]) return { kind: 'invalid' }
+    if (!userResult.rows[0]) {
+      await insertAuditEvent(client, {
+        eventType: 'account_access.token_invalid',
+        actorId: null,
+        actorName: 'System',
+        targetType: 'account_access',
+        targetId: token.user_id,
+      })
+      return { kind: 'invalid' }
+    }
 
     const consumed = await client.query(
       `UPDATE account_access_tokens
@@ -123,7 +156,16 @@ export async function completeAccountAccess(
        WHERE token_hash = $1 AND used_at IS NULL`,
       [tokenHash],
     )
-    if (consumed.rowCount !== 1) return { kind: 'invalid' }
+    if (consumed.rowCount !== 1) {
+      await insertAuditEvent(client, {
+        eventType: 'account_access.token_reused',
+        actorId: null,
+        actorName: 'System',
+        targetType: 'account_access',
+        targetId: token.user_id,
+      })
+      return { kind: 'invalid' }
+    }
 
     const accountResult = token.purpose === 'activation'
       ? await client.query(
@@ -141,7 +183,26 @@ export async function completeAccountAccess(
           [token.user_id, passwordHash],
         )
 
-    if (accountResult.rows.length !== 1) return { kind: 'invalid' }
+    if (accountResult.rows.length !== 1) {
+      await insertAuditEvent(client, {
+        eventType: 'account_access.token_invalid',
+        actorId: null,
+        actorName: 'System',
+        targetType: 'account_access',
+        targetId: token.user_id,
+      })
+      return { kind: 'invalid' }
+    }
+
+    await insertAuditEvent(client, {
+      eventType: token.purpose === 'activation'
+        ? 'account_access.activation_completed'
+        : 'account_access.password_reset_completed',
+      actorId: null,
+      actorName: 'System',
+      targetType: 'account_access',
+      targetId: token.user_id,
+    })
 
     return { kind: 'completed' }
   })

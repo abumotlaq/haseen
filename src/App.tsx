@@ -321,7 +321,10 @@ function AuthenticatedApp({ user }: { user: AuthenticatedUser }) {
           path="/users/:userId"
           element={
             <RequirePermission permissions={["users.read"]}>
-              <UserDetailsPage users={users} />
+              <UserDetailsPage
+                users={users}
+                canManageDirectPermissions={user.permissions.includes("users.update")}
+              />
             </RequirePermission>
           }
         />

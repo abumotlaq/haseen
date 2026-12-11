@@ -522,7 +522,7 @@ test('revokes a direct permission assignment and completes remediation transacti
       { id: 'user-1', role: 'Analyst', status: 'active' },
     ],
     roleAssignments: {
-      Reviewer: ['access-reviews.approve'],
+      Reviewer: ['access-reviews.approve', 'users.read'],
       Analyst: [],
     },
     directAssignments: [{
@@ -561,7 +561,7 @@ test('requires role-wide confirmation and roles.update before removing a role pe
       { id: 'user-2', role: 'Analyst', status: 'active' },
     ],
     roleAssignments: {
-      Reviewer: ['access-reviews.approve'],
+      Reviewer: ['access-reviews.approve', 'users.read'],
       Analyst: ['users.read'],
     },
   })
@@ -607,7 +607,7 @@ test('rolls back a direct assignment revocation when its audit write fails', asy
       { id: 'user-1', role: 'Analyst', status: 'active' },
     ],
     roleAssignments: {
-      Reviewer: ['access-reviews.approve'],
+      Reviewer: ['access-reviews.approve', 'users.read'],
       Analyst: [],
     },
     directAssignments: [{

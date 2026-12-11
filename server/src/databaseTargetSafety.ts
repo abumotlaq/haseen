@@ -1,5 +1,6 @@
 import { isIP } from 'node:net'
 import type { Pool } from 'pg'
+import type { PoolClient } from 'pg'
 
 function parsePostgresInetAddress(
   address: string,
@@ -132,4 +133,54 @@ export async function assertLoopbackPostgresTarget(pool: Pool): Promise<void> {
       'The connected PostgreSQL server is not on a loopback interface; refusing the operation.',
     )
   }
+}
+
+export async function assertDisposableMigrationTarget(
+  pool: Pool | PoolClient,
+): Promise<{ databaseName: string; serverAddress: string }> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'The local migration CLI refuses production execution.',
+    )
+  }
+  if (process.env.ALLOW_DISPOSABLE_DATABASE_MIGRATION !== '1') {
+    throw new Error(
+      'Set ALLOW_DISPOSABLE_DATABASE_MIGRATION=1 only for an explicitly disposable local database.',
+    )
+  }
+  if (process.env.DISPOSABLE_MIGRATION_DB_NAME?.trim()) {
+    // Exact database-name opt-in is verified below.
+  } else {
+    throw new Error(
+      'DISPOSABLE_MIGRATION_DB_NAME must name the explicitly disposable database.',
+    )
+  }
+
+  const result = await pool.query<{
+    database_name: string
+    server_address: string | null
+  }>(
+    `SELECT current_database() AS database_name,
+            inet_server_addr()::text AS server_address`,
+  )
+  const databaseName = result.rows[0]?.database_name
+  const serverAddress = result.rows[0]?.server_address
+  if (!databaseName || !serverAddress) {
+    throw new Error(
+      'Could not verify the actual database name and server address.',
+    )
+  }
+  if (
+    databaseName !== process.env.DISPOSABLE_MIGRATION_DB_NAME
+  ) {
+    throw new Error(
+      'The connected database does not match DISPOSABLE_MIGRATION_DB_NAME.',
+    )
+  }
+  if (!isLoopbackPostgresAddress(serverAddress)) {
+    throw new Error(
+      'The connected PostgreSQL server is not a verified loopback target.',
+    )
+  }
+  return { databaseName, serverAddress }
 }

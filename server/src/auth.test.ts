@@ -65,6 +65,19 @@ function createMockPool(state: MockState): Pool {
         return { rows: [{ '?column?': 1 }], rowCount: 1 }
       }
 
+      if (sql.includes('SELECT locked_until') &&
+          sql.includes('FROM login_attempt_counters')) {
+        return { rows: [], rowCount: 0 }
+      }
+
+      if (sql.includes('INSERT INTO login_attempt_counters')) {
+        return { rows: [], rowCount: 1 }
+      }
+
+      if (sql.includes('DELETE FROM login_attempt_counters')) {
+        return { rows: [], rowCount: 1 }
+      }
+
       if (sql.includes('SELECT EXISTS') && sql.includes('FROM auth_accounts')) {
         return { rows: [{ exists: state.accountExists }], rowCount: 1 }
       }
@@ -1506,7 +1519,7 @@ test('does not allow a role editor to grant a permission they do not have', asyn
 
   assert.equal(response.status, 403)
   assert.deepEqual(await response.json(), {
-    message: 'Cannot grant permissions you do not have.',
+    message: 'Cannot grant or remove permissions outside your authority.',
   })
   assert.deepEqual(server.state.roleAssignments.Administrator, [
     'roles.update',
@@ -1575,7 +1588,7 @@ test('does not allow self-elevation through the actor own role', async (context)
   ])
 })
 
-test('allows an actor to grant an allowed permission and to remove existing unauthorized permissions', async (context) => {
+test('rejects removing an existing permission outside the actor boundary', async (context) => {
   const server = await startTestServer(['roles.update', 'users.read'])
   server.state.roleAssignments.Manager = ['users.delete', 'roles.read']
   context.after(() => server.server.close())
@@ -1594,10 +1607,10 @@ test('allows an actor to grant an allowed permission and to remove existing unau
     },
   )
 
-  assert.equal(response.status, 200)
+  assert.equal(response.status, 403)
   assert.deepEqual(server.state.roleAssignments.Manager, [
     'users.delete',
-    'users.read',
+    'roles.read',
   ])
 })
 

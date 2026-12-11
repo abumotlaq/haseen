@@ -104,6 +104,21 @@ const auditEventTypes: readonly AuditEventType[] = [
   'permission.assignment_revoked',
   'access_review.remediation_completed',
   'system_admin.bootstrap',
+  'account_access.activation_completed',
+  'account_access.password_reset_completed',
+  'account_access.token_invalid',
+  'account_access.token_expired',
+  'account_access.token_reused',
+  'user.created',
+  'user.updated',
+  'user.deleted',
+  'user.deactivated',
+  'user.reactivated',
+  'role.permissions_updated',
+  'auth.login_succeeded',
+  'auth.login_failed',
+  'auth.logout',
+  'auth.authorization_denied',
 ]
 const auditEventTypeSet = new Set<string>(auditEventTypes)
 const accessReviewCampaignStatuses = new Set<AccessReviewCampaignStatus>([
@@ -296,6 +311,23 @@ app.post(
         return
       }
 
+      const accountIdentifier = body.email.trim().toLowerCase()
+      const lockResult = await pool.query<{
+        locked_until: Date | null
+      }>(
+        `SELECT locked_until
+         FROM login_attempt_counters
+         WHERE account_identifier = $1
+           AND locked_until > NOW()`,
+        [accountIdentifier],
+      )
+      if (lockResult.rows[0]) {
+        response.status(429).json({
+          message: 'Unable to sign in. Try again later.',
+        })
+        return
+      }
+
       const result = await pool.query<{
         id: string
         status: UserStatus
@@ -318,6 +350,31 @@ app.post(
       )
 
       if (!account || account.status !== 'active' || !passwordMatches) {
+        await pool.query(
+          `INSERT INTO login_attempt_counters (
+             account_identifier, failed_attempts, locked_until, last_failed_at
+           )
+           VALUES (
+             $1,
+             1,
+             NULL,
+             NOW()
+           )
+           ON CONFLICT (account_identifier) DO UPDATE
+           SET failed_attempts = login_attempt_counters.failed_attempts + 1,
+               locked_until = CASE
+                 WHEN login_attempt_counters.failed_attempts + 1 >= 5
+                 THEN CASE
+                   WHEN login_attempt_counters.locked_until IS NULL
+                     OR login_attempt_counters.locked_until <= NOW()
+                   THEN NOW() + INTERVAL '15 minutes'
+                   ELSE login_attempt_counters.locked_until
+                 END
+                 ELSE NULL
+               END,
+               last_failed_at = NOW()`,
+          [accountIdentifier],
+        )
         response.status(401).json({ message: 'Invalid email or password.' })
         return
       }
@@ -334,6 +391,11 @@ app.post(
         return
       }
 
+      await pool.query(
+        `DELETE FROM login_attempt_counters
+         WHERE account_identifier = $1`,
+        [accountIdentifier],
+      )
       response.json({ user, csrfToken: request.session.csrfToken })
     } catch (error) {
       next(error)
@@ -439,6 +501,281 @@ app.get('/api/users', requirePermission('users.read'), async (_req, res) => {
   }
 })
 
+app.get(
+  '/api/users/:id/permission-assignments',
+  requirePermission('users.read'),
+  async (req, res) => {
+    try {
+      const result = await pool.query<{
+        id: string
+        permission_id: string
+        grant_type: 'permanent' | 'temporary'
+        starts_at: Date
+        expires_at: Date | null
+        revoked_at: Date | null
+        granted_by: string
+        source_access_request_id: string | null
+      }>(
+        `SELECT id, permission_id, grant_type, starts_at, expires_at,
+                revoked_at, granted_by, source_access_request_id
+         FROM user_permission_assignments
+         WHERE user_id = $1
+         ORDER BY created_at DESC, id DESC`,
+        [req.params.id],
+      )
+      return res.status(200).json({
+        assignments: result.rows.map((row) => ({
+          id: row.id,
+          permissionId: row.permission_id,
+          grantType: row.grant_type,
+          startsAt: row.starts_at.toISOString(),
+          expiresAt: row.expires_at?.toISOString() ?? null,
+          revokedAt: row.revoked_at?.toISOString() ?? null,
+          grantedBy: row.granted_by,
+          sourceAccessRequestId: row.source_access_request_id,
+        })),
+      })
+    } catch (error) {
+      console.error('Failed to fetch direct permission assignments:', error)
+      return res.status(500).json({
+        message: 'Failed to fetch direct permission assignments.',
+      })
+    }
+  },
+)
+
+app.post(
+  '/api/users/:id/permission-assignments',
+  requirePermission('users.update'),
+  async (req, res) => {
+    const body: unknown = req.body
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      !('permissionId' in body) ||
+      typeof body.permissionId !== 'string' ||
+      !('grantType' in body) ||
+      (body.grantType !== 'permanent' && body.grantType !== 'temporary')
+    ) {
+      return res.status(400).json({
+        message: 'Invalid permission assignment.',
+      })
+    }
+
+    const actor = req.authUser
+    if (!actor) {
+      return res.status(401).json({ message: 'Authentication required.' })
+    }
+    const targetUserId = req.params.id
+    if (typeof targetUserId !== 'string') {
+      return res.status(400).json({ message: 'Invalid user ID.' })
+    }
+    if (targetUserId === actor.id) {
+      return res.status(403).json({
+        message: 'Users cannot grant direct permissions to themselves.',
+      })
+    }
+
+    const grantType = body.grantType
+    const permissionId = body.permissionId
+    const expiresAt =
+      'expiresAt' in body && typeof body.expiresAt === 'string'
+        ? new Date(body.expiresAt)
+        : null
+    if (
+      grantType === 'temporary' &&
+      (!expiresAt || Number.isNaN(expiresAt.getTime()) || expiresAt <= new Date())
+    ) {
+      return res.status(400).json({
+        message: 'Temporary assignments require a future expiration.',
+      })
+    }
+    if (grantType === 'permanent' && 'expiresAt' in body) {
+      return res.status(400).json({
+        message: 'Permanent assignments cannot have an expiration.',
+      })
+    }
+
+    try {
+      const outcome = await withTransaction(pool, async (client) => {
+        const authorization = await authorizeRoleAssignment(
+          client,
+          actor.id,
+          'users.update',
+          undefined,
+          targetUserId,
+          false,
+          true,
+        )
+        if (authorization.kind !== 'allowed') return authorization
+
+        const permissionResult = await client.query<{ id: string }>(
+          'SELECT id FROM permissions WHERE id = $1',
+          [permissionId],
+        )
+        if (!permissionResult.rows[0]) {
+          return { kind: 'invalid_permission' as const }
+        }
+
+        const actorPermissions = new Set(
+          await loadEffectivePermissions(client, actor.id, actor.role),
+        )
+        if (!actorPermissions.has(permissionId)) {
+          return { kind: 'forbidden' as const }
+        }
+
+        const assignmentId = randomUUID()
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO user_permission_assignments (
+             id, user_id, permission_id, grant_type, starts_at, expires_at,
+             granted_by
+           )
+           VALUES ($1, $2, $3, $4, NOW(), $5, $6)
+           ON CONFLICT DO NOTHING
+           RETURNING id, starts_at, expires_at`,
+          [
+            assignmentId,
+            targetUserId,
+            permissionId,
+            grantType,
+            grantType === 'temporary' ? expiresAt : null,
+            actor.id,
+          ],
+        )
+        if (!inserted.rows[0]) {
+          return { kind: 'already_effective' as const }
+        }
+        await insertAuditEvent(client, {
+          eventType: 'permission.assignment_granted',
+          actorId: actor.id,
+          actorName: actor.name,
+          targetType: 'permission_assignment',
+          targetId: assignmentId,
+        })
+        return { kind: 'created' as const, assignmentId }
+      })
+
+      if (outcome.kind === 'created') {
+        return res.status(201).json({ assignmentId: outcome.assignmentId })
+      }
+      if (outcome.kind === 'invalid_permission') {
+        return res.status(400).json({ message: 'Invalid permission ID.' })
+      }
+      if (outcome.kind === 'already_effective') {
+        return res.status(409).json({
+          message: 'This permanent permission is already assigned.',
+        })
+      }
+      if (outcome.kind === 'forbidden') {
+        return res.status(403).json({ message: 'Permission denied.' })
+      }
+      if (outcome.kind === 'actor_not_found') {
+        return res.status(401).json({ message: 'Authentication required.' })
+      }
+      return res.status(404).json({ message: 'Target user or role not found.' })
+    } catch (error) {
+      console.error('Failed to grant direct permission:', error)
+      return res.status(500).json({
+        message: 'Failed to grant direct permission.',
+      })
+    }
+  },
+)
+
+app.delete(
+  '/api/users/:id/permission-assignments/:assignmentId',
+  requirePermission('users.update'),
+  async (req, res) => {
+    const actor = req.authUser
+    if (!actor) {
+      return res.status(401).json({ message: 'Authentication required.' })
+    }
+    const targetUserId = req.params.id
+    const assignmentId = req.params.assignmentId
+    if (
+      typeof targetUserId !== 'string' ||
+      typeof assignmentId !== 'string'
+    ) {
+      return res.status(400).json({ message: 'Invalid assignment ID.' })
+    }
+    if (targetUserId === actor.id) {
+      return res.status(403).json({
+        message: 'Users cannot revoke direct permissions from themselves.',
+      })
+    }
+
+    try {
+      const outcome = await withTransaction(pool, async (client) => {
+        const authorization = await authorizeRoleAssignment(
+          client,
+          actor.id,
+          'users.update',
+          undefined,
+          targetUserId,
+          false,
+          true,
+        )
+        if (authorization.kind !== 'allowed') return authorization
+
+        const assignment = await client.query<{
+          id: string
+          permission_id: string
+        }>(
+          `SELECT id, permission_id
+           FROM user_permission_assignments
+           WHERE id = $1
+             AND user_id = $2
+             AND revoked_at IS NULL
+           FOR UPDATE`,
+          [assignmentId, targetUserId],
+        )
+        if (!assignment.rows[0]) {
+          return { kind: 'missing' as const }
+        }
+
+        const actorPermissions = new Set(
+          await loadEffectivePermissions(client, actor.id, actor.role),
+        )
+        if (!actorPermissions.has(assignment.rows[0].permission_id)) {
+          return { kind: 'forbidden' as const }
+        }
+
+        await client.query(
+          `UPDATE user_permission_assignments
+           SET revoked_at = NOW()
+           WHERE id = $1 AND revoked_at IS NULL
+           RETURNING id`,
+          [assignmentId],
+        )
+        await insertAuditEvent(client, {
+          eventType: 'permission.assignment_revoked',
+          actorId: actor.id,
+          actorName: actor.name,
+          targetType: 'permission_assignment',
+          targetId: assignmentId,
+        })
+        return { kind: 'revoked' as const }
+      })
+
+      if (outcome.kind === 'revoked') {
+        return res.status(200).json({ message: 'Permission revoked.' })
+      }
+      if (outcome.kind === 'missing') {
+        return res.status(404).json({ message: 'Assignment not found.' })
+      }
+      if (outcome.kind === 'forbidden') {
+        return res.status(403).json({ message: 'Permission denied.' })
+      }
+      return res.status(404).json({ message: 'Target user or role not found.' })
+    } catch (error) {
+      console.error('Failed to revoke direct permission:', error)
+      return res.status(500).json({
+        message: 'Failed to revoke direct permission.',
+      })
+    }
+  },
+)
+
 app.post('/api/users', requirePermission('users.create'), async (req, res) => {
   const { name, email, role, status } = req.body ?? {}
 
@@ -494,6 +831,13 @@ app.post('/api/users', requirePermission('users.create'), async (req, res) => {
          RETURNING id, name, email, role, status`,
         [id, name.trim(), email.trim(), role, status],
       )
+      await insertAuditEvent(client, {
+        eventType: 'user.created',
+        actorId: actor.id,
+        actorName: actor.name,
+        targetType: 'user',
+        targetId: result.rows[0]!.id,
+      })
       return {
         kind: 'created' as const,
         user: result.rows[0]!,
@@ -602,6 +946,20 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
         return authorization
       }
 
+      const previousStatusResult = await client.query<{
+        status: 'active' | 'inactive'
+      }>(
+        `SELECT status
+         FROM users
+         WHERE id = $1
+         FOR UPDATE`,
+        [targetUserId],
+      )
+      const previousStatus = previousStatusResult.rows[0]?.status
+      if (!previousStatus) {
+        return { kind: 'target_user_not_found' as const }
+      }
+
       const updated = await client.query<DbUser>(
         `UPDATE users
          SET name = $1,
@@ -616,6 +974,24 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
       if (!user) {
         return { kind: 'target_user_not_found' as const }
       }
+      if (previousStatus === 'inactive' || user.status === 'inactive') {
+        await client.query(
+          `UPDATE user_permission_assignments
+           SET revoked_at = NOW()
+           WHERE user_id = $1
+             AND revoked_at IS NULL
+             AND (
+               grant_type = 'permanent'
+               OR expires_at > NOW()
+             )`,
+          [targetUserId],
+        )
+        await client.query(
+          `DELETE FROM haseen_sessions
+           WHERE sess->>'userId' = $1`,
+          [targetUserId],
+        )
+      }
       if (user.status === 'inactive') {
         await client.query(
           `UPDATE account_access_tokens
@@ -624,6 +1000,18 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
           [targetUserId],
         )
       }
+      await insertAuditEvent(client, {
+        eventType:
+          previousStatus === 'inactive' && user.status === 'active'
+            ? 'user.reactivated'
+            : previousStatus === 'active' && user.status === 'inactive'
+              ? 'user.deactivated'
+              : 'user.updated',
+        actorId: actor.id,
+        actorName: actor.name,
+        targetType: 'user',
+        targetId: user.id,
+      })
       return { kind: 'updated' as const, user }
     })
 
@@ -690,19 +1078,63 @@ app.put('/api/users/:id', requirePermission('users.update'), async (req, res) =>
 app.delete('/api/users/:id', requirePermission('users.delete'), async (req, res) => {
   try {
     const outcome = await withTransaction(pool, async (client) => {
+      const actor = req.authUser
+      if (!actor) return { kind: 'actor_not_found' as const }
+      const targetUserId = req.params.id
+      if (typeof targetUserId !== 'string') {
+        return { kind: 'missing' as const }
+      }
+      if (targetUserId === actor.id) {
+        return { kind: 'forbidden' as const }
+      }
+
+      const authorization = await authorizeRoleAssignment(
+        client,
+        actor.id,
+        'users.delete',
+        undefined,
+        targetUserId,
+        false,
+        true,
+      )
+      if (authorization.kind !== 'allowed') {
+        return authorization
+      }
+
       const target = await client.query<{ role: UserRole }>(
         'SELECT role FROM users WHERE id = $1 FOR UPDATE',
-        [req.params.id],
+        [targetUserId],
       )
       if (!target.rows[0]) return { kind: 'missing' as const }
       if (target.rows[0].role === 'SYSTEM_ADMIN') {
         return { kind: 'protected' as const }
       }
 
+      await client.query(
+        `UPDATE user_permission_assignments
+         SET revoked_at = NOW()
+         WHERE user_id = $1
+           AND revoked_at IS NULL`,
+        [targetUserId],
+      )
+      await client.query(
+        `DELETE FROM haseen_sessions
+         WHERE sess->>'userId' = $1`,
+        [targetUserId],
+      )
       const result = await client.query(
         'DELETE FROM users WHERE id = $1 RETURNING id',
-        [req.params.id],
+        [targetUserId],
       )
+      if (result.rows.length > 0) {
+        await insertAuditEvent(client, {
+          eventType: 'user.deleted',
+          actorId: actor.id,
+          actorName: actor.name,
+          targetType: 'user',
+          targetId: targetUserId,
+        })
+      }
       return result.rows.length === 0
         ? { kind: 'missing' as const }
         : { kind: 'deleted' as const, id: result.rows[0].id }
@@ -717,6 +1149,29 @@ app.delete('/api/users/:id', requirePermission('users.delete'), async (req, res)
       return res.status(403).json({
         message: 'SYSTEM_ADMIN accounts require the out-of-band recovery process.',
       })
+    }
+    if (
+      outcome.kind === 'forbidden'
+    ) {
+      return res.status(403).json({
+        message: 'You cannot delete this user.',
+      })
+    }
+    if (outcome.kind === 'actor_not_found') {
+      return res.status(401).json({
+        message: 'Authentication required.',
+      })
+    }
+    if (
+      outcome.kind === 'role_not_found' ||
+      outcome.kind === 'target_user_not_found'
+    ) {
+      return res.status(404).json({
+        message: 'User or required role not found.',
+      })
+    }
+    if (outcome.kind !== 'deleted') {
+      throw new Error('Unexpected user deletion authorization result.')
     }
 
     return res.status(200).json({
@@ -901,10 +1356,15 @@ app.put(
           !existingTargetPermissions.has(permissionId) &&
           !actorPermissions.has(permissionId),
       )
-      if (unauthorizedGrant) {
+      const unauthorizedRemoval = [...existingTargetPermissions].some(
+        (permissionId) =>
+          !permissionIds.includes(permissionId) &&
+          !actorPermissions.has(permissionId),
+      )
+      if (unauthorizedGrant || unauthorizedRemoval) {
         await client.query('ROLLBACK')
         return res.status(403).json({
-          message: 'Cannot grant permissions you do not have.',
+          message: 'Cannot grant or remove permissions outside your authority.',
         })
       }
 
@@ -921,6 +1381,13 @@ app.put(
         )
       }
 
+      await insertAuditEvent(client, {
+        eventType: 'role.permissions_updated',
+        actorId: actor.id,
+        actorName: actor.name,
+        targetType: 'role',
+        targetId: roleName,
+      })
       await client.query('COMMIT')
 
       return res.status(200).json({
@@ -1164,6 +1631,8 @@ app.post(
         case 'campaign_completed':
         case 'already_decided':
           return res.status(409).json({ message: 'Review item is already complete.' })
+        case 'forbidden':
+          return res.status(403).json({ message: 'A reviewer cannot decide their own access.' })
         case 'invalid_reason':
           return res.status(400).json({ message: 'A meaningful reason is required for a revocation recommendation.' })
         case 'recorded':
@@ -1764,13 +2233,17 @@ app.use(
     error: unknown,
     _request: express.Request,
     response: express.Response,
-    next: express.NextFunction,
+    _next: express.NextFunction,
   ) => {
-    console.error(
-      'Unhandled API error.',
-      error instanceof Error ? error.name : 'UnknownError',
-    )
-    void next
+    if (process.env.NODE_ENV === 'production') {
+      console.error(
+        'Unhandled API error.',
+        error instanceof Error ? error.name : 'UnknownError',
+      )
+    } else {
+      console.error('Unhandled API error:', error)
+    }
+
     response.status(500).json({ message: 'Internal server error.' })
   },
 )

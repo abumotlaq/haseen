@@ -317,6 +317,7 @@ export type RecordAccessReviewDecisionResult =
   | { kind: 'item_not_found' }
   | { kind: 'already_decided' }
   | { kind: 'invalid_reason' }
+  | { kind: 'forbidden' }
   | { kind: 'recorded'; item: AccessReviewItem; campaignCompleted: boolean }
 
 export async function recordAccessReviewDecision(
@@ -358,9 +359,10 @@ export async function recordAccessReviewDecision(
 
     const itemResult = await client.query<{
       id: string
+      target_user_id: string
       decision: AccessReviewDecision | null
     }>(
-      `SELECT id, decision
+      `SELECT id, target_user_id, decision
        FROM access_review_items
        WHERE id = $1 AND campaign_id = $2
        FOR UPDATE`,
@@ -368,6 +370,9 @@ export async function recordAccessReviewDecision(
     )
     const item = itemResult.rows[0]
     if (!item) return { kind: 'item_not_found' }
+    if (item.target_user_id === input.actor.id) {
+      return { kind: 'forbidden' }
+    }
     if (item.decision !== null) return { kind: 'already_decided' }
 
     const updatedResult = await client.query<ItemRow>(
@@ -503,6 +508,7 @@ export async function remediateAccessReviewDecision(
     )
     if (!target) return { kind: 'target_user_not_found' }
     if (target.role === 'SYSTEM_ADMIN') return { kind: 'forbidden' }
+    if (target.id === input.actor.id) return { kind: 'forbidden' }
 
     const roleNames = [...new Set([actor.role, target.role])].sort()
     const rolesResult = await client.query<{ name: string }>(
@@ -521,7 +527,10 @@ export async function remediateAccessReviewDecision(
     const actorPermissions = new Set(
       await loadEffectivePermissions(client, actor.id, actor.role),
     )
-    if (!actorPermissions.has('access-reviews.approve')) {
+    if (
+      !actorPermissions.has('access-reviews.approve') ||
+      !actorPermissions.has(item.permission_id)
+    ) {
       return { kind: 'forbidden' }
     }
 
